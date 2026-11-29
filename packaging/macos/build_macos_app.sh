@@ -120,11 +120,20 @@ echo "==> 打包 dmg（可选）"
 if command -v hdiutil >/dev/null 2>&1; then
   DMG="$OUT_DIR/SamOffice-macos-${ARCH}-${VERSION}.dmg"
   rm -f "$DMG"
-  if hdiutil create -volname "$APP_NAME" -srcfolder "$APP_DIR" -ov -format UDZO "$DMG" >/dev/null 2>&1; then
-    echo "    $DMG"
+  # dmg 根目录不能直接是 .app：那样挂载后只有一个 app 图标，没有 /Applications 目标，
+  # 用户没法「拖进去安装」。这里做一层 stage 目录，放入 app + /Applications 软链接。
+  STAGE="$OUT_DIR/.dmg-stage-${ARCH}"
+  rm -rf "$STAGE"
+  mkdir -p "$STAGE"
+  # ditto 保留符号链接/权限/xattr，避免拷贝破坏 ad-hoc 签名
+  ditto "$APP_DIR" "$STAGE/$APP_NAME.app"
+  ln -s /Applications "$STAGE/Applications"
+  if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null 2>&1; then
+    echo "    $DMG（含 /Applications 快捷方式）"
   else
     echo "    WARN: dmg 创建失败，已跳过（zip 产物不受影响）"
   fi
+  rm -rf "$STAGE"
 fi
 
 echo "==> 完成: $APP_DIR"
