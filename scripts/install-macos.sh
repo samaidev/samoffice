@@ -29,13 +29,29 @@ case "$(uname -m)" in
     ;;
 esac
 
-echo "==> 查找 SamOffice 最新发布包（macOS ${ARCH}）..."
-URL=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=20" \
-  | grep -o "https://[^\"]*macos-${ARCH}[^\"]*\.zip" \
-  | head -1)
+echo "==> 查找 ${APP_NAME} 最新发布包（macOS ${ARCH}）..."
+
+# 先走 releases/latest 的重定向拿 tag，避免 GitHub API 匿名限流（60 次/小时）
+LATEST_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)
+TAG="${LATEST_URL##*/}"
+VERSION="${TAG#v}"
+
+URL=""
+case "${TAG}" in
+  v[0-9]*) URL="https://github.com/${REPO}/releases/download/${TAG}/${APP_NAME}-macos-${ARCH}-${VERSION}.zip" ;;
+esac
+
+# 回退：按 tag 拼出的地址不可用（命名变化 / 拿不到 tag）时，扫描 API 资产
+if [ -z "${URL}" ] || ! curl -fsIL -o /dev/null "${URL}" 2>/dev/null; then
+  URL=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=20" 2>/dev/null \
+    | grep -o "https://[^\"]*macos-${ARCH}[^\"]*\.zip" \
+    | head -1 || true)
+fi
 
 if [ -z "${URL}" ]; then
-  echo "没有找到 macOS ${ARCH} 安装包。请到 https://github.com/${REPO}/releases 手动下载。" >&2
+  echo "无法确定最新的 macOS ${ARCH} 安装包（网络不通，或 GitHub API 被限流）。" >&2
+  echo "    请到 https://github.com/${REPO}/releases 手动下载 .zip 或 .dmg。" >&2
   exit 1
 fi
 echo "    ${URL}"
@@ -44,10 +60,13 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 echo "==> 下载"
-curl -fL --progress-bar -o "$TMP/SamOffice.zip" "$URL"
+if ! curl -fL --progress-bar -o "$TMP/${APP_NAME}.zip" "${URL}"; then
+  echo "下载失败，请检查网络后重试，或到 https://github.com/${REPO}/releases 手动下载。" >&2
+  exit 1
+fi
 
 echo "==> 解包"
-ditto -x -k "$TMP/SamOffice.zip" "$TMP/out"
+ditto -x -k "$TMP/${APP_NAME}.zip" "$TMP/out"
 SRC=$(/usr/bin/find "$TMP/out" -maxdepth 2 -type d -name "${APP_NAME}.app" | head -1)
 if [ -z "$SRC" ]; then
   echo "压缩包里没有找到 ${APP_NAME}.app" >&2
@@ -68,5 +87,5 @@ xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
 /usr/bin/codesign --force --deep --sign - "$TARGET" >/dev/null 2>&1 || true
 
 echo "==> 安装完成：${TARGET}"
-echo "    启动: open -a \"${TARGET}\"（或在启动台搜索 SamOffice）"
+echo "    启动: open -a \"${TARGET}\"（或在启动台搜索 ${APP_NAME}）"
 open -a "$TARGET" 2>/dev/null || true
