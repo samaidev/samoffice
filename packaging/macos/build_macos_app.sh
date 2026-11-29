@@ -136,6 +136,13 @@ if command -v hdiutil >/dev/null 2>&1; then
     # ditto 保留符号链接/权限/xattr，避免拷贝破坏 ad-hoc 签名
     ditto "$APP_DIR" "$MOUNT_POINT/$APP_NAME.app"
     ln -s /Applications "$MOUNT_POINT/Applications"
+    # 双击即可安装的脚本：拷到 /Applications、去掉隔离标记、重新签名后启动。
+    # 未公证的包在 macOS 15 上已经不能右键「打开」绕过 Gatekeeper，
+    # 走这个脚本（等价于命令行安装）用户就不用去系统设置里点「仍要打开」。
+    if [ -f packaging/macos/install-samoffice.command ]; then
+      cp packaging/macos/install-samoffice.command "$MOUNT_POINT/安装 SamOffice.command"
+      chmod +x "$MOUNT_POINT/安装 SamOffice.command"
+    fi
     cp "$ICNS" "$MOUNT_POINT/.VolumeIcon.icns"
     if command -v SetFile >/dev/null 2>&1; then
       # 卷图标要同时设 icnC 类型和根目录的 C 标志，Finder 才会采用 .VolumeIcon.icns
@@ -150,7 +157,7 @@ if command -v hdiutil >/dev/null 2>&1; then
     hdiutil detach "$MOUNT_POINT" >/dev/null 2>&1 || true
     rm -f "$DMG"
     if hdiutil convert "$RW" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null 2>&1; then
-      echo "    ${DMG}（SamOffice 在左、Applications 在右，含卷图标）"
+      echo "    ${DMG}（SamOffice 在左、安装脚本居中、Applications 在右，含卷图标）"
     else
       echo "    WARN: dmg 转换失败，已跳过（zip 产物不受影响）"
     fi
