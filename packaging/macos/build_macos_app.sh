@@ -129,7 +129,7 @@ if command -v hdiutil >/dev/null 2>&1; then
   ditto "$APP_DIR" "$STAGE/$APP_NAME.app"
   ln -s /Applications "$STAGE/Applications"
   if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null 2>&1; then
-    echo "    $DMG（含 /Applications 快捷方式）"
+    echo "    ${DMG}（含 /Applications 快捷方式）"
   else
     echo "    WARN: dmg 创建失败，已跳过（zip 产物不受影响）"
   fi
