@@ -33,7 +33,7 @@ fi
 case "$ARCH" in
   arm64) GOARCH="arm64" ;;
   x64|amd64|x86_64) ARCH="x64"; GOARCH="amd64" ;;
-  *) echo "未知 ARCH: $ARCH（可选 arm64 / x64）" >&2; exit 1 ;;
+  *) echo "未知 ARCH: ${ARCH}（可选 arm64 / x64）" >&2; exit 1 ;;
 esac
 
 APP_NAME="SamOffice"

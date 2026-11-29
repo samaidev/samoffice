@@ -29,7 +29,7 @@ case "$(uname -m)" in
     ;;
 esac
 
-echo "==> 查找 SamOffice 最新发布包（macOS $ARCH）..."
+echo "==> 查找 SamOffice 最新发布包（macOS ${ARCH}）..."
 URL=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=20" \
   | grep -o "https://[^\"]*macos-${ARCH}[^\"]*\.zip" \
   | head -1)
