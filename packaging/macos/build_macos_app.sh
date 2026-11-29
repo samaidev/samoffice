@@ -41,7 +41,7 @@ APP_DIR="$OUT_DIR/$APP_NAME.app"
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 BIN="$MACOS_DIR/samoffice"
-ICNS="build/darwin/AppIcon.icns"
+ICNS=""
 
 echo "==> SamOffice macOS 构建  version=$VERSION  arch=$ARCH"
 
@@ -68,26 +68,26 @@ CGO_ENABLED=1 GOOS=darwin GOARCH="$GOARCH" \
 chmod +x "$BIN"
 
 echo "==> 应用图标"
-if [ ! -f "$ICNS" ]; then
-  # 仓库未带 icns 时，用 Xcode 自带 sips/iconutil 从同一张 build/appicon.png 现场生成
-  # （Windows 的 build/windows/icon.ico 也来自这张图，两端图标一致）
-  WORK=$(mktemp -d)
-  ICONSET="$WORK/AppIcon.iconset"
-  mkdir -p "$ICONSET"
-  for spec in 16:1 16:2 32:1 32:2 128:1 128:2 256:1 256:2 512:1 512:2; do
-    size="${spec%%:*}"
-    scale="${spec##*:}"
-    px=$((size * scale))
-    if [ "$scale" = "2" ]; then
-      name="icon_${size}x${size}@2x.png"
-    else
-      name="icon_${size}x${size}.png"
-    fi
-    sips -z "$px" "$px" build/appicon.png --out "$ICONSET/$name" >/dev/null
-  done
-  iconutil -c icns "$ICONSET" -o "$ICNS"
-  rm -rf "$WORK"
-fi
+# 每次都从 build/appicon.png 现场生成 icns，不复用仓库里已存在的文件：
+# 旧仓库版 build/darwin/AppIcon.icns 里 16px/32px 这几档是噪声数据，
+# 而 Finder 窗口标题栏和路径栏正好取小尺寸显示，图标就会显示错乱。
+# （Windows 的 build/windows/icon.ico 也来自这张图，两端图标一致）
+ICON_WORK=$(mktemp -d)
+ICONSET="$ICON_WORK/AppIcon.iconset"
+mkdir -p "$ICONSET"
+for spec in 16:1 16:2 32:1 32:2 128:1 128:2 256:1 256:2 512:1 512:2; do
+  size="${spec%%:*}"
+  scale="${spec##*:}"
+  px=$((size * scale))
+  if [ "$scale" = "2" ]; then
+    name="icon_${size}x${size}@2x.png"
+  else
+    name="icon_${size}x${size}.png"
+  fi
+  sips -z "$px" "$px" build/appicon.png --out "$ICONSET/$name" >/dev/null
+done
+ICNS="$ICON_WORK/AppIcon.icns"
+iconutil -c icns "$ICONSET" -o "$ICNS"
 cp "$ICNS" "$RES_DIR/AppIcon.icns"
 
 echo "==> Info.plist"
@@ -159,5 +159,7 @@ if command -v hdiutil >/dev/null 2>&1; then
   fi
   rm -f "$RW"
 fi
+
+rm -rf "$ICON_WORK"
 
 echo "==> 完成: $APP_DIR"
