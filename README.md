@@ -18,7 +18,25 @@ Core features: **Dual-mode architecture** (Wails desktop + standalone HTTP servi
 |----------|---------|
 | **macOS** (Apple Silicon / Intel, installs to `/Applications`) | `curl -fsSL https://raw.githubusercontent.com/samaidev/samoffice/main/scripts/install-macos.sh \| bash` |
 | **Linux** x64 (installs to `~/.local`, no root) | `curl -fsSL https://raw.githubusercontent.com/samaidev/samoffice/main/scripts/install-linux.sh \| bash` |
-| **Windows** | download `SamOffice-setup-<version>.exe` from the [latest release](../../releases/latest) and double-click (English / 简体中文, no admin rights) |
+| **Windows** x64 (installer, English / 简体中文, no admin rights) | one-line command below, or download `SamOffice-setup-<version>.exe` from the [latest release](../../releases/latest) |
+
+Copy-paste commands:
+
+```bash
+# macOS (Apple Silicon / Intel) — installs SamOffice.app into /Applications
+curl -fsSL https://raw.githubusercontent.com/samaidev/samoffice/main/scripts/install-macos.sh | bash
+
+# Linux x64 — installs into ~/.local, no root required
+curl -fsSL https://raw.githubusercontent.com/samaidev/samoffice/main/scripts/install-linux.sh | bash
+```
+
+```powershell
+# Windows x64 — downloads the latest SamOffice-setup-*.exe and starts the installer
+$r = irm https://api.github.com/repos/samaidev/samoffice/releases/latest
+$a = $r.assets | ? { $_.name -like 'SamOffice-setup-*.exe' } | select -First 1
+irm $a.browser_download_url -OutFile "$env:TEMP\$($a.name)"
+& "$env:TEMP\$($a.name)"
+```
 
 The scripts fetch the newest matching asset from GitHub Releases: macOS takes `SamOffice-macos-<arch>-<version>.zip` and installs `SamOffice.app` (same `AppIcon.icns` / `Info.plist` set as the Windows packaging icons); Linux takes `SamOffice-linux-x64-<version>.tar.gz` and installs the binary, the `.desktop` menu entry and the icon.
 

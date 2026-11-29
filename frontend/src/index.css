@@ -695,11 +695,12 @@ input:focus, textarea:focus, select:focus {
 }
 @media (max-width: 768px) {
   .ribbon-scroll {
-    overflow-x: auto;
-    overflow-y: visible;
-    flex-wrap: nowrap;
+    /* 不能在窄屏启用横向滚动：overflow-x:auto 会把 overflow-y 强制计算为 auto，
+       导致色板等弹出菜单被 ribbon 容器裁剪（表现为被下方公式栏“挡住”）。
+       窄屏同样改为换行，弹出菜单保持完整显示。 */
+    overflow: visible;
+    flex-wrap: wrap;
     scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
   }
   .ribbon-scroll::-webkit-scrollbar {
     display: none;

@@ -18,7 +18,25 @@
 |------|------|
 | **macOS**（Apple Silicon / Intel，安装到 `/Applications`） | `curl -fsSL https://raw.githubusercontent.com/samaidev/samoffice/main/scripts/install-macos.sh \| bash` |
 | **Linux** x64（安装到 `~/.local`，无需 root） | `curl -fsSL https://raw.githubusercontent.com/samaidev/samoffice/main/scripts/install-linux.sh \| bash` |
-| **Windows** | 到[最新发布](../../releases/latest)下载 `SamOffice-setup-<版本>.exe` 双击安装（中英双语界面，无需管理员权限） |
+| **Windows** x64（安装包，中英双语界面，无需管理员权限） | 用下方命令一键下载安装，或到[最新发布](../../releases/latest)手动下载 `SamOffice-setup-<版本>.exe` |
+
+直接复制命令：
+
+```bash
+# macOS（Apple Silicon / Intel）—— 安装 SamOffice.app 到 /Applications
+curl -fsSL https://raw.githubusercontent.com/samaidev/samoffice/main/scripts/install-macos.sh | bash
+
+# Linux x64 —— 安装到 ~/.local，无需 root
+curl -fsSL https://raw.githubusercontent.com/samaidev/samoffice/main/scripts/install-linux.sh | bash
+```
+
+```powershell
+# Windows x64 —— 下载最新的 SamOffice-setup-*.exe 并启动安装程序
+$r = irm https://api.github.com/repos/samaidev/samoffice/releases/latest
+$a = $r.assets | ? { $_.name -like 'SamOffice-setup-*.exe' } | select -First 1
+irm $a.browser_download_url -OutFile "$env:TEMP\$($a.name)"
+& "$env:TEMP\$($a.name)"
+```
 
 脚本从 GitHub Release 取最新的匹配产物：macOS 取 `SamOffice-macos-<arch>-<version>.zip`，装出 `SamOffice.app`（图标、`Info.plist` 与 Windows 打包同一套）；Linux 取 `SamOffice-linux-x64-<version>.tar.gz`，安装二进制、`.desktop` 菜单项与图标。
 

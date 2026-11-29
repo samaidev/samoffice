@@ -21,7 +21,7 @@ import { decideOpen } from './lib/openroute'
 type Tab = 'document' | 'spreadsheet' | 'slide' | 'markdown' | 'html' | 'pdf' | 'about'
 
 // 应用版本号（底部状态栏展示；发版时同步更新）
-const APP_VERSION = 'v0.8.24'
+const APP_VERSION = 'v0.8.25'
 // [err-report-v2] 暴露版本给 window —— index.html 的崩溃覆盖层报送时读取
 ;(window as any).samofficeVersion = APP_VERSION
 
@@ -347,10 +347,27 @@ ${t('sample.md.more')}
     setSheetSnapshot(w.sheetSnapshot ?? null)
     setSlideSnapshot(w.slideSnapshot ?? null)
     setPdfOpenSignal(w.pdf ?? null)
-    setSheetEpoch(w.sheetEpoch)
+    // 避免编辑器在「当前激活的表格窗口刚被编辑过，紧接着用同一窗口快照 applyWindow」
+    // 时被 remount：编辑器 key 是 `${activeWindowId}-${sheetEpoch}`，对每一次键变都会重建
+    // 实例并从 sheetInitial 重新初始化，从而擦掉用户刚输入的内容。已知触发点有两处：
+    //  ① 新建/打开表格后异步 readXLSX 回来，win.sheetEpoch = sheetEpoch+1 被 captureActive
+    //     写入顶层实时状态，而 activeWindow 的 sheetEpoch 还沿用旧值，随后某处（如窗口
+    //     关闭/切换，或活性窗口快照同步）拿这个快照.applyWindow → sheetEpoch 变 → editor
+    //     remount → 第一个输入格子被清掉。
+    //  ② activateWindowData / openResult 中 `win.sheetEpoch = sheetEpoch + 1` 写入后，再次
+    //     applyWindow 到当前激活窗口（同一 id）时发生同样的 epoch 跳变。
+    // 结论：同一 activeWindowId 的表格窗口上，把 sheetEpoch 设为「快照里的值」只会让 editor
+    // key 变化触发一次 remount；所以只有在实际切换窗口（activeWindowId 变化）时才往快照
+    // 里带 sheetEpoch/sheetInitial，否则始终别往顶层实时修改器里同步它 —— 编辑器自己通过
+    // onSheetsChange 回传脏指纹，不需要顶层实时回写同步 epoch。
+    const wasSpreadsheet = activeWindow?.type === 'spreadsheet' && activeWindow.id === w.id
+    if (!wasSpreadsheet) {
+      setSheetEpoch(w.sheetEpoch)
+      // 切换表格窗口：sheetInitial 随快照恢复，equals 切换才生效
+      const hadSheet = !!sheetInitial
+      if (w.sheets) setSheetInitial(w.sheets.map(s => ({ ...s })))
+    }
     setSlideEpoch(w.slideEpoch)
-    // r44：clamp 50-300 —— 历史窗口快照若带异常 zoom（如 1），恢复时兜底到 100，
-    // 避免 transform scale(0.01) 的 1% 视图
     setDocZoom(Number.isFinite(w.zoom) && w.zoom >= 50 && w.zoom <= 300 ? w.zoom : 100)
     setSpellErrors(w.spellErrors ?? [])
   }

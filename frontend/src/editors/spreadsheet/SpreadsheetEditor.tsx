@@ -1208,16 +1208,33 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
         })()
         return
       }
-      // round60：Ctrl+D 复制选中图片（无图片选中时保持 Excel 的“向下填充”由网格键盘处理）
-      if (!inInput && mod && key === 'd' && selPics.length) { e.preventDefault(); duplicatePics(); return }
-      // round60：Ctrl+A 选中图片时全选本表所有图片
-      if (!inInput && mod && key === 'a' && selPics.length) {
-        e.preventDefault()
-        selectPics([...(sheetImages[activeId] || []).map(p => p.id), ...(sheetCharts[activeId] || []).map(c => c.id)])
-        return
-      }
+              // round60：Ctrl+D 复制选中图片（无图片选中时保持 Excel 的“向下填充”由网格键盘处理）
+        if (!inInput && mod && key === 'd' && selPics.length) { e.preventDefault(); duplicatePics(); return }
+        // round60：Ctrl+A 选中图片时全选本表所有图片
+        if (!inInput && mod && key === 'a' && selPics.length) {
+          e.preventDefault()
+          selectPics([...(sheetImages[activeId] || []).map(p => p.id), ...(sheetCharts[activeId] || []).map(c => c.id)])
+          return
+        }
 
-      // 字体格式 加粗 / 斜体 / 下划线
+        // 粘贴（Cmd+V）：与右键/功能区粘贴共用 readSystemClipboard 与 pasteSmart，
+        // 这样 macOS WKWebView（navigator.clipboard 失效）下也能从 Excel/记事本复制的内容粘贴进来。
+        if (!inInput && mod && key === 'v') {
+          e.preventDefault()
+          const doPaste = async () => {
+            try {
+              const txt = await readSystemClipboard()
+              const last = lastCopyTextRef.current
+              if (txt && txt !== last) { if (pasteText(txt)) return }
+              if (clipboard) { pasteCells(); return }
+              if (txt) { pasteText(txt) }
+            } catch {}
+          }
+          void doPaste()
+          return
+        }
+
+        // 字体格式 加粗 / 斜体 / 下划线
       if (!inInput && mod && key === 'b') { e.preventDefault(); setCellFmtRange({ bold: !getCell(active.r, active.c).bold }); return }
       if (!inInput && mod && key === 'i') { e.preventDefault(); setCellFmtRange({ italic: !getCell(active.r, active.c).italic }); return }
       if (!inInput && mod && key === 'u') { e.preventDefault(); setCellFmtRange({ under: !getCell(active.r, active.c).under }); return }
@@ -1962,6 +1979,9 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   }
   // 清除选区内容（保留格式）：Delete / Backspace 快捷键；作用于全部选中区域
   const clearCellsContent = () => {
+    // Excel 模型：正在编辑单元格时清除，先提交当前编辑缓冲，否则输入框里的 buf
+    // 会一直遮盖写入的空值，且后续 Enter/点击另一格会把旧 buf 写回。
+    if (editCellRef.current) { commitEdit() }
     pushHistory()
     setData(d => {
       const nd = { ...d }
@@ -2532,20 +2552,64 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   const onPicMenu = (x: number, y: number, picId: string) => {
     setMenu({ x, y, r: active.r, c: active.c, kind: picId.startsWith('c') ? 'chart' : 'pic', picId })
   }
+  // 拖拽列/行标头边界时，若被拖动的列（行）落在多选的整列（整行）选区里，
+  // 对齐 MS Excel：同一尺寸应用到所有选中列（行）
+  const resizeTargetCols = (c: number): number[] => {
+    const areas = allAreas().filter(a => a.mode === 'col' && c >= Math.min(a.c1, a.c2) && c <= Math.max(a.c1, a.c2))
+    if (!areas.length) return [c]
+    const set = new Set<number>()
+    for (const a of areas) for (let x = Math.min(a.c1, a.c2); x <= Math.max(a.c1, a.c2); x++) set.add(x)
+    return [...set]
+  }
+  const resizeTargetRows = (r: number): number[] => {
+    const areas = allAreas().filter(a => a.mode === 'row' && r >= Math.min(a.r1, a.r2) && r <= Math.max(a.r1, a.r2))
+    if (!areas.length) return [r]
+    const set = new Set<number>()
+    for (const a of areas) for (let y = Math.min(a.r1, a.r2); y <= Math.max(a.r1, a.r2); y++) set.add(y)
+    return [...set]
+  }
   // 表头右缘拖拽调整列宽（mousemove 实时更新，40~600px）
-  const colResizeRef = useRef<{ c: number; startX: number; startW: number } | null>(null)
+  const colResizeRef = useRef<{ c: number; startX: number; startW: number; targets: number[] } | null>(null)
   const startColResize = (e: React.MouseEvent, c: number) => {
     e.preventDefault()
     e.stopPropagation()
-    colResizeRef.current = { c, startX: e.clientX, startW: curColWidths[c] || 80 }
+    colResizeRef.current = { c, startX: e.clientX, startW: curColWidths[c] || 80, targets: resizeTargetCols(c) }
     const onMove = (ev: MouseEvent) => {
       const st = colResizeRef.current
       if (!st) return
       const w = Math.max(40, Math.min(600, st.startW + ev.clientX - st.startX))
-      setColWidths(m => ({ ...m, [activeId]: { ...(m[activeId] || {}), [st.c]: w } }))
+      setColWidths(m => {
+        const sheet = { ...(m[activeId] || {}) }
+        for (const t of st.targets) sheet[t] = w
+        return { ...m, [activeId]: sheet }
+      })
     }
     const onUp = () => {
       colResizeRef.current = null
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+  // 行标头下缘拖拽调整行高（mousemove 实时更新，20~600px）
+  const rowResizeRef = useRef<{ r: number; startY: number; startH: number; targets: number[] } | null>(null)
+  const startRowResize = (e: React.MouseEvent, r: number) => {
+    e.preventDefault()
+    e.stopPropagation()
+    rowResizeRef.current = { r, startY: e.clientY, startH: rowH(r), targets: resizeTargetRows(r) }
+    const onMove = (ev: MouseEvent) => {
+      const st = rowResizeRef.current
+      if (!st) return
+      const h = Math.max(20, Math.min(600, st.startH + ev.clientY - st.startY))
+      setRowHeights(m => {
+        const sheet = { ...(m[activeId] || {}) }
+        for (const t of st.targets) sheet[t] = h
+        return { ...m, [activeId]: sheet }
+      })
+    }
+    const onUp = () => {
+      rowResizeRef.current = null
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -2769,10 +2833,17 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   // 右键菜单与功能区的粘贴都走这里 —— 旧实现只用内部 clipboard 且不可用时直接禁用，
   // 导致从外部复制后「粘贴」灰掉或点了没反应。
   const pasteSmart = async () => {
+    // Excel 模型：正在编辑单元格时粘贴，应先提交当前编辑缓冲，否则编辑输入框显示
+    // 的旧 buf 会一直遮盖写入的结果，且后续 Enter/点击另一格会把旧 buf 写回，
+    // 让粘贴看起来「没生效」。（仅当编辑目标与粘贴锚点一致的常见情况也能覆盖。）
+    if (editCellRef.current) {
+      const { r, c } = editCellRef.current
+      commitEdit()
+      // commitEdit 会把 sel 移往 commit 后的下一格；把锚点拉回粘贴基准格
+      setActive({ r, c })
+    }
     const txt = await readSystemClipboard()
     const last = lastCopyTextRef.current
-    // 系统剪贴板里的内容与上次「表格内复制」写入的不一致 → 说明用户在别处复制了新内容，
-    // 以系统剪贴板为准（否则会一直粘回很久之前复制的那块单元格）。
     if (txt && txt !== last) { if (pasteText(txt)) return }
     if (clipboard) { pasteCells(); return }
     if (txt) { pasteText(txt) }
@@ -4190,7 +4261,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
               return (
               <tr key={r} style={rowHpx !== 28 ? { height: rowHpx } : undefined}>
                 {showHeadings && (
-                <td className={`w-10 sm:w-12 h-7 text-center text-xs transition-colors cursor-pointer select-none ${isFrozenRow || (frozen && freezeAt!.c > 0) ? 'sticky z-30' : ''}`}
+                <td className={`w-10 sm:w-12 h-7 text-center text-xs transition-colors cursor-pointer select-none relative ${isFrozenRow || (frozen && freezeAt!.c > 0) ? 'sticky z-30' : ''}`}
                   style={{ background: rowInAnyArea(r) ? 'rgba(59,130,246,0.30)' : (active.r === r ? 'rgba(59,130,246,0.14)' : 'var(--color-bg-alt)'), border: '1px solid var(--color-heading-border)', color: 'var(--color-text-muted)', top: isFrozenRow ? frozenTop : undefined, left: frozen && freezeAt!.c > 0 ? 0 : undefined, height: rowHpx, ...(isFrozenRow || (frozen && freezeAt!.c > 0) ? { boxShadow: 'inset 0 0 0 1px var(--color-heading-border)', borderColor: 'transparent' } : {}) }}
                   onMouseDown={e => {
                     // 右键/中键不改变行选区（Excel 行为，防止右键撤销已选行）
@@ -4231,6 +4302,9 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                       title={gr.collapsed ? tf('sheet.expandGroup', '展开分组') : tf('sheet.collapseGroup', '折叠分组')}>{gr.collapsed ? '+' : '−'}</button>
                   )}
                   {r + 1}{gr && <span className="ml-0.5 text-[8px] opacity-60">▎</span>}
+                  {/* 行高拖拽调整手柄（对齐列宽右缘手柄） */}
+                  <span className="absolute bottom-0 left-0 h-1.5 w-full cursor-row-resize" title={tf('sheet.resizeRow', '拖拽调整行高')}
+                    onMouseDown={e => startRowResize(e, r)} />
                 </td>
                 )}
                 {Array.from({ length: cols }).map((_, c) => {
@@ -4433,7 +4507,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                         // === 编辑态：仅正在编辑的单元格渲染输入控件（Excel 模型）===
                         if (isEditing && editCell) {
                           if (cell.wrap) {
-                            return <textarea ref={editInputRef as any} value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, true)} rows={1} className="w-full px-2 outline-none bg-transparent resize-none select-text" style={{ ...common as any, whiteSpace: 'pre-wrap', overflow: 'hidden' }} />
+                            return <textarea ref={editInputRef as any} value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, true)} rows={1} className="w-full px-2 outline-none bg-transparent resize-none select-text" style={{ ...common as any, height: rowH(r), minHeight: rowH(r), lineHeight: `${rowH(r)}px`, whiteSpace: 'pre-wrap', overflow: 'hidden' }} />
                           }
                           if (cell.valid) {
                             const opts = cell.valid.split(',').map(x => x.trim()).filter(Boolean)
@@ -4442,7 +4516,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                               {opts.map(o => <option key={o} value={o}>{o}</option>)}
                             </select>
                           }
-                          return <input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full h-7 px-2 outline-none bg-transparent select-text" style={common as any} />
+                          return <input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full px-2 outline-none bg-transparent select-text" style={{ ...common as any, height: rowH(r), minHeight: rowH(r), lineHeight: `${rowH(r)}px` }} />
                         }
                         // === 显示态：纯 span 展示（不抢占键盘焦点，方向键/回车/输入由网格统一处理）===
                         const display = fmtDisplay(cell)
