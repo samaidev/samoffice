@@ -120,20 +120,44 @@ echo "==> 打包 dmg（可选）"
 if command -v hdiutil >/dev/null 2>&1; then
   DMG="$OUT_DIR/SamOffice-macos-${ARCH}-${VERSION}.dmg"
   rm -f "$DMG"
-  # dmg 根目录不能直接是 .app：那样挂载后只有一个 app 图标，没有 /Applications 目标，
-  # 用户没法「拖进去安装」。这里做一层 stage 目录，放入 app + /Applications 软链接。
-  STAGE="$OUT_DIR/.dmg-stage-${ARCH}"
-  rm -rf "$STAGE"
-  mkdir -p "$STAGE"
-  # ditto 保留符号链接/权限/xattr，避免拷贝破坏 ad-hoc 签名
-  ditto "$APP_DIR" "$STAGE/$APP_NAME.app"
-  ln -s /Applications "$STAGE/Applications"
-  if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null 2>&1; then
-    echo "    ${DMG}（含 /Applications 快捷方式）"
+  # 用 -srcfolder 直接打出来的 dmg 只有一个 app：没有 /Applications 拖放目标，
+  # 也无法定制窗口布局和卷图标。所以先建可读写镜像并挂载，写内容后再转只读压缩：
+  #   - SamOffice.app + /Applications 快捷方式（app 在左，Applications 在右）
+  #   - .DS_Store：仓库里的布局模板（CI runner 上没有 Finder，靠模板复用固定位置）
+  #   - .VolumeIcon.icns + SetFile -a C：挂载后 Finder 路径栏/桌面显示的卷图标
+  RW="$OUT_DIR/.dmg-rw-${ARCH}.dmg"
+  rm -f "$RW"
+  SIZE_MB=$(( $(du -sm "$APP_DIR" | cut -f1) + 30 ))
+  MOUNT_POINT=""
+  if hdiutil create -size "${SIZE_MB}m" -fs HFS+ -volname "$APP_NAME" -ov "$RW" >/dev/null 2>&1; then
+    MOUNT_POINT=$(hdiutil attach -readwrite "$RW" | grep -o '/Volumes/.*' | head -1 || true)
+  fi
+  if [ -n "$MOUNT_POINT" ] && [ -d "$MOUNT_POINT" ]; then
+    # ditto 保留符号链接/权限/xattr，避免拷贝破坏 ad-hoc 签名
+    ditto "$APP_DIR" "$MOUNT_POINT/$APP_NAME.app"
+    ln -s /Applications "$MOUNT_POINT/Applications"
+    cp "$ICNS" "$MOUNT_POINT/.VolumeIcon.icns"
+    if command -v SetFile >/dev/null 2>&1; then
+      # 卷图标要同时设 icnC 类型和根目录的 C 标志，Finder 才会采用 .VolumeIcon.icns
+      SetFile -c icnC "$MOUNT_POINT/.VolumeIcon.icns" || true
+      SetFile -a C "$MOUNT_POINT" || true
+    fi
+    if [ -f packaging/macos/dmg-layout.DS_Store ]; then
+      cp packaging/macos/dmg-layout.DS_Store "$MOUNT_POINT/.DS_Store"
+    fi
+    rm -rf "$MOUNT_POINT/.fseventsd"
+    sync
+    hdiutil detach "$MOUNT_POINT" >/dev/null 2>&1 || true
+    rm -f "$DMG"
+    if hdiutil convert "$RW" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null 2>&1; then
+      echo "    ${DMG}（SamOffice 在左、Applications 在右，含卷图标）"
+    else
+      echo "    WARN: dmg 转换失败，已跳过（zip 产物不受影响）"
+    fi
   else
     echo "    WARN: dmg 创建失败，已跳过（zip 产物不受影响）"
   fi
-  rm -rf "$STAGE"
+  rm -f "$RW"
 fi
 
 echo "==> 完成: $APP_DIR"
