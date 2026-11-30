@@ -120,6 +120,12 @@ def _ver_tuple(v: str):
     return tuple(parts)
 
 
+def _name_version(name: str) -> str:
+    """从产物文件名取版本号，如 SamOffice-setup-0.8.26.exe -> '0.8.26'。"""
+    found = re.findall(r"\d+\.\d+\.\d+", name or "")
+    return found[-1] if found else ""
+
+
 def update_catalog(catalog_path: Path, product: str, version: str, platform: str,
                    local: Path, hf_url: str, ms_url: str,
                    gh_release_repo: str | None = None) -> None:
@@ -150,17 +156,35 @@ def update_catalog(catalog_path: Path, product: str, version: str, platform: str
             p["latest"] = v
             files = p.setdefault("files", {})
             cur = files.get(platform)
+            newer = (not cur_latest or cur is None
+                     or _ver_tuple(v) > _ver_tuple(_name_version(cur.get("name", ""))))
             if cur is None:
                 files[platform] = entry
-            elif entry["kind"] == "installer" and cur.get("kind") != "installer":
-                # 主文件位让给安装包，原主文件降级为 extras
-                entry.setdefault("extras", []).insert(0, cur)
+            elif newer or (entry["kind"] == "installer" and cur.get("kind") != "installer"):
+                # 主文件位让给安装包；新版本的主条目也顶掉旧版本。
+                # 旧主条目连同它自己的 extras 平铺降级，避免 extras 嵌套。
+                old_extras = cur.pop("extras", [])
+                entry.setdefault("extras", []).extend([cur, *old_extras])
                 files[platform] = entry
             else:
                 cur.setdefault("extras", []).append(entry)
             break
     else:
         raise KeyError(f"product {product} not in catalog")
+    # extras 去重：同一个产物只保留第一次出现，且不与主条目重名
+    for p in cat["products"]:
+        for e in p.get("files", {}).values():
+            seen = {e.get("name")}
+            keep = []
+            for x in e.get("extras", []):
+                if x.get("name") in seen:
+                    continue
+                seen.add(x.get("name"))
+                keep.append(x)
+            if keep:
+                e["extras"] = keep
+            else:
+                e.pop("extras", None)
     import datetime
     cat["updated"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     catalog_path.write_text(json.dumps(cat, ensure_ascii=False, indent=2), encoding="utf-8")
