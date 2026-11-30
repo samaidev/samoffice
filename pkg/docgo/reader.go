@@ -22,8 +22,8 @@ func (d *Document) Headings() []*Heading {
 	return hs
 }
 
-// Tables 返回所有表格
-func (d *Document) Tables() []*Table {
+// TablesStructured 返回所有表格（结构化对象；文本形式见 docgo.go 的 Tables）
+func (d *Document) TablesStructured() []*Table {
 	var ts []*Table
 	for _, e := range d.elements {
 		if t, ok := e.(*Table); ok {

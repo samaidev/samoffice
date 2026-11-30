@@ -183,22 +183,31 @@ func (p *Presentation) Save(path string) error {
 func (p *Presentation) Bytes() ([]byte, error) {
         buf := &bytes.Buffer{}
         w := zip.NewWriter(buf)
-        writeFile(w, "[Content_Types].xml", contentTypesXML())
+        notesCount := 0
+        for _, s := range p.slides {
+                if s.notes != "" { notesCount++ }
+        }
+        writeFile(w, "[Content_Types].xml", contentTypesXML(notesCount, len(p.slides)))
         writeFile(w, "_rels/.rels", rootRelsXML)
         writeFile(w, "docProps/core.xml", p.corePropsXML())
         writeFile(w, "ppt/presentation.xml", p.presentationXML())
         writeFile(w, "ppt/_rels/presentation.xml.rels", p.presRelsXML())
+        // 幻灯片母版/版式/主题：ECMA-376 必需部件（缺任一 PowerPoint 判损坏拒绝打开），
+        // 骨架由 template.go 提供。
+        writeFile(w, "ppt/slideMasters/slideMaster1.xml", slideMasterXML)
+        writeFile(w, "ppt/slideMasters/_rels/slideMaster1.xml.rels", slideMasterRelsXML)
+        writeFile(w, "ppt/slideLayouts/slideLayout1.xml", slideLayoutXML)
+        writeFile(w, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", slideLayoutRelsXML)
+        writeFile(w, "ppt/theme/theme1.xml", themeXML)
 
-        imgID := 0
         for i, slide := range p.slides {
                 slideNum := i + 1
                 writeFile(w, fmt.Sprintf("ppt/slides/slide%d.xml", slideNum), slide.slideXML(slideNum))
-                hasImg := len(slide.images) > 0
-                if hasImg {
-                        writeFile(w, fmt.Sprintf("ppt/slides/_rels/slide%d.xml.rels", slideNum), slide.slideRelsXML(slideNum))
-                        for _, img := range slide.images {
-                                imgID++
-                                imgPath := fmt.Sprintf("ppt/media/image%d.png", imgID)
+                // rels 始终写入：layout 引用是 ECMA-376 必需，与有无图片无关。
+                writeFile(w, fmt.Sprintf("ppt/slides/_rels/slide%d.xml.rels", slideNum), slide.slideRelsXML(slideNum))
+                if len(slide.images) > 0 {
+                        for idx, img := range slide.images {
+                                imgPath := fmt.Sprintf("ppt/media/image%d.png", imageNumber(slideNum, idx))
                                 if len(img.data) > 0 {
                                         writeFileBytes(w, imgPath, img.data)
                                 } else if img.path != "" {
@@ -352,7 +361,8 @@ func (p *Presentation) presentationXML() string {
 </p:childTnLst></p:cTn></p:seq>
 </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`, p.advanceTime*1000))
         }
-        sb.WriteString("<p:sldIdLst>\n")
+        sb.WriteString(`<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
+<p:sldIdLst>\n`)
         for i := range p.slides {
                 sb.WriteString(fmt.Sprintf(`<p:sldId id="%d" r:id="rId%d"/>`, 256+i, i+2))
         }
@@ -365,6 +375,8 @@ func (p *Presentation) presRelsXML() string {
         sb.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 `)
+        // rId1 固定指向母版，与 presentationXML 中的 sldMasterId 对应。
+        sb.WriteString(`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>`)
         for i := range p.slides {
                 sb.WriteString(fmt.Sprintf(`<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide%d.xml"/>`, i+2, i+1))
         }
@@ -747,14 +759,22 @@ func (s *Slide) slideXML(num int) string {
         return sb.String()
 }
 
+// imageNumber 每张幻灯片独立编号图片（slideNum*100+idx+1），
+// 关系与部件共享同一规则，保证 rels Target 与实际部件一一对应。
+func imageNumber(slideNum, idx int) int {
+        return slideNum*100 + idx + 1
+}
+
 func (s *Slide) slideRelsXML(num int) string {
         var sb strings.Builder
         sb.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 `)
+        // 幻灯片必须经由版式关联到母版（ECMA-376 必需）。
+        sb.WriteString(`<Relationship Id="rIdLayout1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>`)
         for i := range s.images {
                 relID := fmt.Sprintf("rIdImg%d_%d", num, i+1)
-                sb.WriteString(fmt.Sprintf(`<Relationship Id="%s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image%d.png"/>`, relID, num*100+i+1))
+                sb.WriteString(fmt.Sprintf(`<Relationship Id="%s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image%d.png"/>`, relID, imageNumber(num, i)))
         }
         sb.WriteString("</Relationships>")
         return sb.String()
@@ -774,15 +794,28 @@ func (s *Slide) notesXML(num int) string {
 </p:notes>`, escapeXML(s.notes))
 }
 
-func contentTypesXML() string {
-        return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+func contentTypesXML(notesCount, slideCount int) string {
+        var sb strings.Builder
+        sb.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Default Extension="png" ContentType="image/png"/>
   <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
   <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
-</Types>`
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+`)
+        // 幻灯片与备注按张声明（notesSlide 与对应 slide 一一对应）。
+        for i := 1; i <= slideCount; i++ {
+                sb.WriteString(fmt.Sprintf(`  <Override PartName="/ppt/slides/slide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>%s`, i, "\n"))
+        }
+        for i := 1; i <= notesCount; i++ {
+                sb.WriteString(fmt.Sprintf(`  <Override PartName="/ppt/notesSlides/notesSlide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>%s`, i, "\n"))
+        }
+        sb.WriteString("</Types>")
+        return sb.String()
 }
 
 const rootRelsXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

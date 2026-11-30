@@ -63,7 +63,7 @@ func TestStructuralParse(t *testing.T) {
 	}
 
 	// 6. 验证表格
-	tables := doc2.Tables()
+	tables := doc2.TablesStructured()
 	if len(tables) < 1 {
 		t.Errorf("Tables count = %d, want >= 1", len(tables))
 	}

@@ -2,7 +2,6 @@ package pptgo
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -22,7 +21,7 @@ func TestCreateAndSave(t *testing.T) {
 	s2.AddTitle("内容页")
 	s2.AddBullets([]string{"要点1", "要点2"})
 
-	tmpFile := filepath.Join(t.TempDir(), "pptgo-test.pptx")
+	tmpFile := "/tmp/pptgo-test.pptx"
 	if err := prs.Save(tmpFile); err != nil {
 		t.Fatal(err)
 	}
