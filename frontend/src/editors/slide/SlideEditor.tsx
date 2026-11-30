@@ -4,6 +4,7 @@ import { useI18n } from '../../i18n'
 import { PrintDialog, PAPER_SIZES } from '../../components/PrintDialog'
 import { Dropdown } from '../../components/Dropdown'
 import { SlideData, SlideShape } from '../../lib/openroute'
+import { retextParas } from './retext'
 
 interface Slide {
   id: number; title: string; content: string; bg: string
@@ -1867,17 +1868,18 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
     const val = editAreaRef.current?.value ?? ''
     if (editing.type === 'shape') {
       const sh = current.shapes[editing.index]
-      if (sh) {
+      if (sh && val !== (sh.text || '')) {
         const patch: Partial<ShapeItem> = { text: val }
         if (sh.paras && sh.paras.length) {
-          // 有 paras 的形状：编辑后用第一个非空 run 的样式重建单段，
-          // 否则画布继续渲染旧 paras，看到的仍是编辑前的文字
-          const first = sh.paras.flatMap(p => p.runs || []).find(r => (r.text || '').trim()) || sh.paras[0]?.runs?.[0]
-          patch.paras = [{ runs: [{ text: val, color: first?.color, fontSize: first?.fontSize, bold: first?.bold, italic: first?.italic, underline: first?.underline, font: first?.font }] }]
+          // 有 paras 的形状：按改动区间重写（保留其余字符/段落的 run 样式），
+          // 否则整段会退化成第一个 run 的样式（改字后“样式丢失”）。
+          patch.paras = retextParas(sh.paras, sh.text || '', val)
         }
         updateShape(editing.index, patch)
       }
     } else {
+      const at = current.artTexts[editing.index]
+      if (at && val === (at.text || '')) { setEditing(null); return }
       updateArtText(editing.index, { text: val })
     }
     setEditing(null)
@@ -2949,7 +2951,7 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
                       <div className="w-full h-full flex items-center px-2"><audio src={sh.media.src} controls style={{ width: '100%', pointerEvents: 'none' }} /></div>
                     )}
                     {editing?.type === 'shape' && editing?.index === i ? (
-                      <textarea ref={editAreaRef} defaultValue={sh.text} onBlur={commitEdit} onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); commitEdit() } }} className="w-full h-full outline-none bg-transparent resize-none" style={{ color: 'inherit', fontSize: 'inherit', fontWeight: 'inherit', textAlign: (sh.textAlign || 'center') as any, lineHeight: 'inherit', background: 'rgba(255,255,255,0.15)', padding: 2 }} />
+                      <textarea ref={editAreaRef} defaultValue={sh.text} onBlur={commitEdit} onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); commitEdit() } }} className="w-full h-full outline-none bg-transparent resize-none" style={{ color: 'inherit', fontFamily: 'inherit', fontStyle: 'inherit', fontWeight: 'inherit', textDecoration: 'inherit', letterSpacing: 'inherit', fontSize: 'inherit', textAlign: (sh.textAlign || 'center') as any, lineHeight: 'inherit', whiteSpace: 'pre-wrap', overflow: 'hidden', background: 'rgba(255,255,255,0.15)', padding: 2 }} />
                     ) : sh.text && !(sh.media && (sh.media.type === 'video' || sh.media.type === 'audio')) && (<span style={{ pointerEvents: 'none', display: 'block', textShadow: sh.fill && !sh.fill.startsWith('url') ? '0 1px 2px rgba(0,0,0,0.3)' : 'none', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
                       {sh.paras && sh.paras.some(p => p.runs && p.runs.length) ? (
                         sh.paras.map((p, pi) => {
@@ -2999,7 +3001,7 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
               {current.artTexts.map((at, i) => (
                 <div key={i} className="absolute group cursor-move" onMouseDown={(e) => { if (editing?.type === 'art' && editing?.index === i) return; e.stopPropagation(); const sel = pickSelection([{ type: 'art', index: i }], { type: 'art', index: i }, e.shiftKey); dragRecordedRef.current = false; setDragInfo({ startX: e.clientX, startY: e.clientY, origX: at.x, origY: at.y, mode: 'move', items: dragItemsOf(sel.length ? sel : [{ type: 'art', index: i }]) }) }} onDoubleClick={(e) => { e.stopPropagation(); startEdit('art', i) }} onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); pickSelection([{ type: 'art', index: i }], { type: 'art', index: i }, e.shiftKey); setContextMenu({ x: e.clientX, y: e.clientY, type: 'art', index: i }) }} style={{ left: `${at.x / 8}px`, top: `${at.y / 8}px`, transform: at.rotation ? `rotate(${at.rotation}deg)` : '', zIndex: 21, outline: isSelEl('art', i) ? '2px solid var(--color-primary)' : 'none', outlineOffset: '4px' }}>
                   {editing?.type === 'art' && editing?.index === i ? (
-                    <textarea ref={editAreaRef} defaultValue={at.text} onBlur={commitEdit} onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); commitEdit() } }} className="outline-none bg-transparent resize-none" style={{ fontSize: `${at.fontSize / 2.5}px`, fontWeight: 700, color: at.color, textAlign: 'center', background: 'rgba(255,255,255,0.15)', padding: 2, minWidth: 80 }} />
+                    <textarea ref={editAreaRef} defaultValue={at.text} onBlur={commitEdit} onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); commitEdit() } }} className="outline-none bg-transparent resize-none" style={{ fontFamily: 'inherit', fontSize: `${at.fontSize / 2.5}px`, fontWeight: 700, color: at.color, textAlign: 'center', background: 'rgba(255,255,255,0.15)', padding: 2, minWidth: 80 }} />
                   ) : (
                   <span style={{
                     fontSize: `${at.fontSize / 2.5}px`, fontWeight: 700,
