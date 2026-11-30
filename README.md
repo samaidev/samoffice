@@ -3,7 +3,9 @@
 A cross-platform Office suite (Documents / Spreadsheets / Presentations) built with Go + Web technologies.
 Core features: **Dual-mode architecture** (Wails desktop + standalone HTTP service), **fault-tolerant document parsing**, **spell-check dictionary**.
 
-![SamOffice desktop app — About screen and editor shell (macOS, English UI)](docs/images/screenshot-en.png)
+| Documents | Spreadsheets | Presentations |
+|:---:|:---:|:---:|
+| <img src="docs/images/screenshot-doc-en.png" width="400" alt="SamOffice document editor (macOS, English UI)"> | <img src="docs/images/screenshot-sheet-en.png" width="400" alt="SamOffice spreadsheet editor (macOS, English UI)"> | <img src="docs/images/screenshot-slides-en.png" width="400" alt="SamOffice presentation editor (macOS, English UI)"> |
 
 > **[中文版 / Chinese version](README.zh-CN.md)**
 

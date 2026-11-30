@@ -3,7 +3,9 @@
 基于 Go + Web 技术构建的跨平台 Office 套件（文档 / 表格 / 演示）。
 核心特性：**双模架构**（Wails 桌面 + 独立 HTTP 服务）、**强容错文档解析**、**拼写纠错词库**。
 
-![SamOffice 桌面端界面（macOS，中文）](docs/images/screenshot-zh.png)
+| 文档 | 表格 | 演示 |
+|:---:|:---:|:---:|
+| <img src="docs/images/screenshot-doc-zh.png" width="400" alt="SamOffice 文档编辑器（macOS，中文）"> | <img src="docs/images/screenshot-sheet-zh.png" width="400" alt="SamOffice 表格编辑器（macOS，中文）"> | <img src="docs/images/screenshot-slides-zh.png" width="400" alt="SamOffice 演示编辑器（macOS，中文）"> |
 
 > **[English version](README.md)**
 
