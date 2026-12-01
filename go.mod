@@ -78,4 +78,5 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 
-replace github.com/samaidev/officecore => /home/z/my-project/repos/officecore
+// round74: officecore 以 third_party 内嵌（私有库 CI 拉不到; replace 用仓库相对路径，任何 runner 可构建）
+replace github.com/samaidev/officecore => ./third_party/officecore

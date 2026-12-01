@@ -1,0 +1,7 @@
+# Binaries
+*.exe
+*.test
+
+# Test output
+/tmp/
+*.out

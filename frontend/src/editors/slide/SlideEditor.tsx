@@ -351,6 +351,36 @@ const parasToHTML = (paras: TextPara[], field: 'title' | 'content', base: React.
 
 const escHTML = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
+// round74（用户主诉②：设置字体有时失效）：WebKit 系 WebView（mac WKWebView /
+// Linux webkitgtk）点击工具栏控件（select/input/button）时焦点离开 contentEditable，
+// DOM 选区会被清空 —— richSelection() 实时读不到选区，选定文字命令回退成整段。
+// 处理：selectionchange 时把字段内非折叠选区暂存于此（字符区间），工具栏命令
+// 回退消费；输入文字后区间失效（偏移漂移）置空，focusField 切换后不匹配即弃用。
+let richSelCapture: { field: string; start: number; end: number } | null = null
+
+// round74：titleParas/contentParas → 写盘 wire 格式。
+// 内部 run.fontSize 是画布 px（与形状 paras 同一坐标系），Go runWrite 只认
+// sizePt(pt) —— 换算公式与 shape 路径一致（pt = px·72·pageW/(914400·808)）。
+// spc 为 pt×100 直存（OOXML rPr@spc 语义）；strike/color/font 直存。
+const fieldParasToWire = (paras: TextPara[] | undefined, pageW: number): any[] | undefined => {
+  if (!paras || !paras.length) return undefined
+  const pxToPt = (px: number) => Math.round(px * 72 * pageW / (914400 * 808))
+  return paras.map(p => ({
+    align: p.align === 'left' ? 'l' : p.align === 'center' ? 'c' : p.align === 'right' ? 'r' : undefined,
+    runs: p.runs.map(r => ({
+      text: r.text,
+      color: r.color,
+      sizePt: r.fontSize ? pxToPt(r.fontSize) : undefined,
+      bold: r.bold || undefined,
+      italic: r.italic || undefined,
+      underline: r.underline || undefined,
+      strike: r.strike || undefined,
+      font: r.font,
+      spc: r.spc != null ? r.spc : undefined,
+    })),
+  }))
+}
+
 // RichField：受控 contentEditable（标题/正文富文本）
 // - paras/renderKey 变化时重写 DOM（选区命令更新 paras 后视图同步；
 //   撤销/换页/外部更新同路）
@@ -432,6 +462,23 @@ const RichField = ({ paras, plain, className, style, placeholder, onFocus, onInp
     }
     lastParasRef.current = paras
   }, [paras, plain, renderKey])
+  // round74：selectionchange 捕获本字段选区（WebKit 点击工具栏会清 DOM 选区，
+  // 工具栏命令靠这份缓存对选定文字生效）。输入文字会使缓存偏移失效 → 置空。
+  useEffect(() => {
+    const onSelChange = () => {
+      const el = ref.current
+      if (!el) return
+      const sel = window.getSelection()
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return
+      const node = sel.anchorNode
+      const inField = !!node && (el.contains(node) || (node.nodeType === Node.TEXT_NODE && el.contains(node.parentElement)))
+      if (!inField) return
+      const r = richSelOffsets(el)
+      if (r && r.end > r.start) richSelCapture = { field, start: r.start, end: r.end }
+    }
+    document.addEventListener('selectionchange', onSelChange)
+    return () => document.removeEventListener('selectionchange', onSelChange)
+  }, [field])
   return (
     <div
       ref={ref}
@@ -441,10 +488,11 @@ const RichField = ({ paras, plain, className, style, placeholder, onFocus, onInp
       data-ph={placeholder}
       className={className}
       style={{ ...style, outline: 'none', background: 'transparent', minHeight: '1em', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
-      onFocus={() => onFocus?.()}
+      onFocus={() => { richSelCapture = null; onFocus?.() }}
       onInput={() => {
         const el = ref.current
         if (!el) return
+        richSelCapture = null // 文字变化 → 捕获的选区偏移失效
         const text = el.innerText
         if (!text.trim()) { onInput?.(null); return }
         onInput?.(extractParas(el))
@@ -624,7 +672,8 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
   // 与 emuShapesToItems 的 run 换算一致（ptToPx = pt·914400·808/(72·pageW)）
   const fieldParasFromData = (src: any, pageW: number): TextPara[] | undefined => {
     if (!Array.isArray(src) || !src.length) return undefined
-    const ptToPx = (pt: number) => Math.round(pt * 914400 * 808 / (72 * pageW))
+    // round74：不取整（浮点 px）—— 保存端 pxToPt 再取整后与原 pt 精确一致（往返无漂移）
+    const ptToPx = (pt: number) => (pt * 914400 * 808) / (72 * pageW)
     return src.map((p: any) => ({
       align: p.align,
       bullet: !!p.bullet,
@@ -1099,9 +1148,12 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
         titleStyle: (s as any).titleStyle || undefined,
         contentStyle: (s as any).contentStyle || undefined,
         // round73：选定文字富文本（runs 带 bold/italic/underline/strike/color/sizePt/font/spc）——
-        // 写盘端占位符逐 run 写出；读取端还原回 titleParas/contentParas
-        titleParas: (s as any).titleParas || undefined,
-        contentParas: (s as any).contentParas || undefined,
+        // 写盘端占位符逐 run 写出；读取端还原回 titleParas/contentParas。
+        // round74：必须走 wire 格式转换 —— runs 内部是 fontSize(画布 px)，Go 端
+        // runWrite 只认 sizePt(pt)；旧版原样透传导致 run 级字号保存即丢（sz 全回
+        // 落默认 18pt，用户报告"有时不生效"的另一实例）。
+        titleParas: fieldParasToWire((s as any).titleParas, PAGE_W),
+        contentParas: fieldParasToWire((s as any).contentParas, PAGE_W),
         notes: s.notes,
         bg: s.bg,
         shapes,
@@ -1289,7 +1341,7 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
   const applyFontSizePt = (pt: number) => {
     const npt = Math.max(8, Math.min(400, Math.round(pt)))
     const sel = richSelection()
-    if (sel) { setRunStyle(sel.field, { fontSize: ptToPxUI(npt) }); return }
+    if (sel) { setRunStyle(sel.field, { fontSize: (npt * 914400 * 808) / (72 * deckW) }); return }
     if (focusField) { applyTextStyle(focusField, { fontSize: npt }); return }
     if (!selectedEl) { softHint(); return }
     if (selectedEl.type === 'art') { updateArtText(selectedEl.index, { fontSize: npt }); return }
@@ -1380,44 +1432,63 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
     }
     return out
   }
+  // round74：focusField 切换（点进另一字段 / 点画布空白 / 点选形状）即作废
+  // 选区捕获缓存 —— 防止旧字段选区被误用到新目标（round73 e2e 用例 9 回归根因）。
+  const updateFocusField = (f: 'title' | 'content' | null) => {
+    setFocusField(prev => {
+      if (prev !== f) richSelCapture = null
+      return f
+    })
+  }
   // 当前选区（在 RichField 内且非折叠）→ { field, 全文字符区间 }；否则 null
+  // round74：WebKit 系 WebView 点击工具栏会清 DOM 选区（焦点离开 contentEditable）
+  // —— 实时选区读不到时回退 selectionchange 捕获的缓存（focusField 一致才可信，
+  // 防止用户已点到形状/其他字段后误用旧区间）。
   const richSelection = (): { field: 'title' | 'content'; start: number; end: number } | null => {
     const sel = window.getSelection()
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null
-    const anchorNode = sel.anchorNode
-    const fieldEl = anchorNode instanceof HTMLElement
-      ? (anchorNode.closest('[data-richfield]') as HTMLElement | null)
-      : (anchorNode?.parentElement?.closest('[data-richfield]') as HTMLElement | null)
-    if (!fieldEl) return null
-    const field = fieldEl.getAttribute('data-richfield') as 'title' | 'content'
-    // 选区在全文字符坐标中的区间：遍历 DOM 文本节点累计偏移
-    const walk = (n: Node): number => {
-      let off = 0
-      for (const c of Array.from(n.childNodes)) {
-        if (c === anchorNode || (c.contains && c.contains(anchorNode))) {
-          return off + (c === anchorNode ? (sel.anchorOffset || 0) : walk(c))
-        }
-        off += (c.textContent || '').length
-      }
-      return off
-    }
-    const start = walk(fieldEl)
-    const focusNode = sel.focusNode
-    let end = start
-    if (focusNode) {
-      const walk2 = (n: Node): number => {
-        let off = 0
-        for (const c of Array.from(n.childNodes)) {
-          if (c === focusNode || (c.contains && c.contains(focusNode))) {
-            return off + (c === focusNode ? (sel.focusOffset || 0) : walk2(c))
+    if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+      const anchorNode = sel.anchorNode
+      const fieldEl = anchorNode instanceof HTMLElement
+        ? (anchorNode.closest('[data-richfield]') as HTMLElement | null)
+        : (anchorNode?.parentElement?.closest('[data-richfield]') as HTMLElement | null)
+      if (fieldEl) {
+        const field = fieldEl.getAttribute('data-richfield') as 'title' | 'content'
+        // 选区在全文字符坐标中的区间：遍历 DOM 文本节点累计偏移
+        const walk = (n: Node): number => {
+          let off = 0
+          for (const c of Array.from(n.childNodes)) {
+            if (c === anchorNode || (c.contains && c.contains(anchorNode))) {
+              return off + (c === anchorNode ? (sel.anchorOffset || 0) : walk(c))
+            }
+            off += (c.textContent || '').length
           }
-          off += (c.textContent || '').length
+          return off
         }
-        return off
+        const start = walk(fieldEl)
+        const focusNode = sel.focusNode
+        let end = start
+        if (focusNode) {
+          const walk2 = (n: Node): number => {
+            let off = 0
+            for (const c of Array.from(n.childNodes)) {
+              if (c === focusNode || (c.contains && c.contains(focusNode))) {
+                return off + (c === focusNode ? (sel.focusOffset || 0) : walk2(c))
+              }
+              off += (c.textContent || '').length
+            }
+            return off
+          }
+          end = walk2(fieldEl)
+        }
+        if (end > start) return { field, start, end: Math.max(start, end) }
       }
-      end = walk2(fieldEl)
     }
-    return { field, start: Math.min(start, end), end: Math.max(start, end) }
+    // 回退：捕获缓存（用户仍在该字段工作时有效）
+    const cap = richSelCapture
+    if (cap && cap.end > cap.start && focusField === cap.field) {
+      return { field: cap.field as 'title' | 'content', start: cap.start, end: cap.end }
+    }
+    return null
   }
   // 选区/整段应用 run 样式：patch(r) 返回新 run 字段
   //   sel 为 null 时应用到全部 run（整段语义 —— MS PPT 无选区点 B = 整段切换）
@@ -1736,7 +1807,7 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
   // round73：点选形状/艺术字 = 目标切换 —— 清空 focusField（旧版残留时，
   // 随后的字体/颜色命令误走标题/正文分支而非选中形状，round71 e2e 复现）。
   const pickSelection = (members: SelEl[], primary: SelEl, shift?: boolean): SelEl[] => {
-    if (focusField) setFocusField(null)
+    if (focusField) updateFocusField(null)
     if (shift) {
       const allIn = members.every(m => selectedEls.some(c => sameSel(c, m)))
       const next = allIn
@@ -2844,32 +2915,32 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
             style={{ width: 808, height: canvasH, background: current.bg, boxShadow: '0 20px 40px rgba(15, 23, 42, 0.12)', transform: `scale(${zoom / 100})`, transformOrigin: 'center', flexShrink: 0 }}>
             {/* round58：背景纹理层（bgRef → 主题 blipFill + duotone；multiply 近似双色调） */}
             {current.bgImg && <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', ...bgImgStyle(current.bgImg, current.bgImgTileW, current.bgImgTileH) }} />}
-            <div className="absolute inset-0 flex flex-col p-6 sm:p-10 md:p-14 relative" onMouseDown={e => { setSelectedEl(null); if (e.target === e.currentTarget) setFocusField(null) }}>
+            <div className="absolute inset-0 flex flex-col p-6 sm:p-10 md:p-14 relative" onMouseDown={e => { setSelectedEl(null); if (e.target === e.currentTarget) updateFocusField(null) }}>
               {/* 文字内容（round73：标题/正文改为 contentEditable 富文本 RichField ——
                   支持选定文字调整字体/字号/颜色/加粗/斜体/下划线/删除线/字符间距，
                   旧 input/textarea 只能整段样式。纯文本 title/content 与 paras 双轨同步。） */}
               {current.layout === 'title' && (
                 <div className="flex-1 flex flex-col justify-center items-center text-center relative z-10">
-                  <RichField field="title" paras={current.titleParas} plain={current.title} renderKey={`t-${active}`} className="text-2xl sm:text-3xl md:text-4xl text-center bg-transparent w-full" style={{ letterSpacing: '-0.02em', ...fieldStyleToCSS(current.titleStyle, 'title', isDark, ptToPxUI) }} placeholder={t('slide.placeholder.title')} onFocus={() => setFocusField('title')} onInput={(ps) => commitFieldParas('title', ps)} />
-                  <RichField field="content" paras={current.contentParas} plain={current.content} renderKey={`c-${active}`} className="text-sm sm:text-base md:text-lg text-center mt-3 bg-transparent w-full" style={fieldStyleToCSS(current.contentStyle, 'content', isDark, ptToPxUI)} placeholder={t('slide.placeholder.subtitle')} onFocus={() => setFocusField('content')} onInput={(ps) => commitFieldParas('content', ps)} />
+                  <RichField field="title" paras={current.titleParas} plain={current.title} renderKey={`t-${active}`} className="text-2xl sm:text-3xl md:text-4xl text-center bg-transparent w-full" style={{ letterSpacing: '-0.02em', ...fieldStyleToCSS(current.titleStyle, 'title', isDark, ptToPxUI) }} placeholder={t('slide.placeholder.title')} onFocus={() => updateFocusField('title')} onInput={(ps) => commitFieldParas('title', ps)} />
+                  <RichField field="content" paras={current.contentParas} plain={current.content} renderKey={`c-${active}`} className="text-sm sm:text-base md:text-lg text-center mt-3 bg-transparent w-full" style={fieldStyleToCSS(current.contentStyle, 'content', isDark, ptToPxUI)} placeholder={t('slide.placeholder.subtitle')} onFocus={() => updateFocusField('content')} onInput={(ps) => commitFieldParas('content', ps)} />
                 </div>
               )}
               {current.layout === 'content' && (
                 <>
-                  <RichField field="title" paras={current.titleParas} plain={current.title} renderKey={`t-${active}`} className="text-xl sm:text-2xl mb-4 bg-transparent relative z-10" style={fieldStyleToCSS(current.titleStyle, 'title', isDark, ptToPxUI)} placeholder={t('slide.placeholder.title')} onFocus={() => setFocusField('title')} onInput={(ps) => commitFieldParas('title', ps)} />
+                  <RichField field="title" paras={current.titleParas} plain={current.title} renderKey={`t-${active}`} className="text-xl sm:text-2xl mb-4 bg-transparent relative z-10" style={fieldStyleToCSS(current.titleStyle, 'title', isDark, ptToPxUI)} placeholder={t('slide.placeholder.title')} onFocus={() => updateFocusField('title')} onInput={(ps) => commitFieldParas('title', ps)} />
                   <div className="w-12 h-1 rounded mb-4" style={{ background: 'var(--color-primary)' }}></div>
-                  <RichField field="content" paras={current.contentParas} plain={current.content} renderKey={`c-${active}`} className="flex-1 text-sm sm:text-base bg-transparent relative z-10" style={{ ...fieldStyleToCSS(current.contentStyle, 'content', isDark, ptToPxUI), whiteSpace: 'pre-wrap', wordBreak: 'break-word' }} placeholder={t('slide.placeholder.content')} onFocus={() => setFocusField('content')} onInput={(ps) => commitFieldParas('content', ps)} />
+                  <RichField field="content" paras={current.contentParas} plain={current.content} renderKey={`c-${active}`} className="flex-1 text-sm sm:text-base bg-transparent relative z-10" style={{ ...fieldStyleToCSS(current.contentStyle, 'content', isDark, ptToPxUI), whiteSpace: 'pre-wrap', wordBreak: 'break-word' }} placeholder={t('slide.placeholder.content')} onFocus={() => updateFocusField('content')} onInput={(ps) => commitFieldParas('content', ps)} />
                 </>
               )}
               {current.layout === 'section' && (
                 <div className="flex-1 flex flex-col justify-center items-center text-center relative z-10 px-10">
                   <div className="w-14 h-1.5 rounded mb-5" style={{ background: 'var(--color-primary)' }}></div>
-                  <RichField field="title" paras={current.titleParas} plain={current.title} renderKey={`t-${active}`} className="text-3xl sm:text-4xl text-center bg-transparent w-full" style={fieldStyleToCSS(current.titleStyle, 'title', isDark, ptToPxUI)} placeholder={t('slide.placeholder.title')} onFocus={() => setFocusField('title')} onInput={(ps) => commitFieldParas('title', ps)} />
-                  <RichField field="content" paras={current.contentParas} plain={current.content} renderKey={`c-${active}`} className="text-sm sm:text-base text-center mt-4 bg-transparent w-full" style={fieldStyleToCSS(current.contentStyle, 'content', isDark, ptToPxUI)} placeholder={t('slide.placeholder.subtitle')} onFocus={() => setFocusField('content')} onInput={(ps) => commitFieldParas('content', ps)} />
+                  <RichField field="title" paras={current.titleParas} plain={current.title} renderKey={`t-${active}`} className="text-3xl sm:text-4xl text-center bg-transparent w-full" style={fieldStyleToCSS(current.titleStyle, 'title', isDark, ptToPxUI)} placeholder={t('slide.placeholder.title')} onFocus={() => updateFocusField('title')} onInput={(ps) => commitFieldParas('title', ps)} />
+                  <RichField field="content" paras={current.contentParas} plain={current.content} renderKey={`c-${active}`} className="text-sm sm:text-base text-center mt-4 bg-transparent w-full" style={fieldStyleToCSS(current.contentStyle, 'content', isDark, ptToPxUI)} placeholder={t('slide.placeholder.subtitle')} onFocus={() => updateFocusField('content')} onInput={(ps) => commitFieldParas('content', ps)} />
                 </div>
               )}
               {current.layout === 'blank' && !current.shapes.length && (
-                <RichField field="content" paras={current.contentParas} plain={current.content} renderKey={`c-${active}`} className="flex-1 text-sm bg-transparent relative z-10" style={{ ...fieldStyleToCSS(current.contentStyle, 'content', isDark, ptToPxUI), whiteSpace: 'pre-wrap', wordBreak: 'break-word' }} placeholder={t('slide.placeholder.blank')} onFocus={() => setFocusField('content')} onInput={(ps) => commitFieldParas('content', ps)} />
+                <RichField field="content" paras={current.contentParas} plain={current.content} renderKey={`c-${active}`} className="flex-1 text-sm bg-transparent relative z-10" style={{ ...fieldStyleToCSS(current.contentStyle, 'content', isDark, ptToPxUI), whiteSpace: 'pre-wrap', wordBreak: 'break-word' }} placeholder={t('slide.placeholder.blank')} onFocus={() => updateFocusField('content')} onInput={(ps) => commitFieldParas('content', ps)} />
               )}
 
               {/* 母版/版式装饰层（对齐 MS PPT：每页底层渲染该页版式的非占位符形状；

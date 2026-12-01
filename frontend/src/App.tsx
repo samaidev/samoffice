@@ -81,6 +81,15 @@ function normalizePath(raw: string): string {
   return p.trim()
 }
 
+// round74（用户主诉③：每次保存都弹"替换文件"确认，macOS 上必现）：真实磁盘
+// 路径判断 —— 旧版只认 Windows 盘符（C:\），macOS/Linux 的绝对路径以 / 开头
+// 永远判否 → "快速保存"每次都弹"另存为"对话框，目标文件已存在时系统必问
+// 「替换？」。Windows 正常、Linux 同样中招。补 /（POSIX 绝对路径）与
+// \\（UNC 网络路径），快速保存即可静默覆盖当前文件，另存为仍走对话框。
+function isRealDiskPath(p: string): boolean {
+  return /^([A-Za-z]:[\\/]|\/|\\\\)/.test(String(p))
+}
+
 // base64 → Blob，用于本地模式读取 PDF 等二进制文件后在 WebView 中预览
 function base64ToBlob(b64: string, mime: string): Blob {
   const bin = atob(b64)
@@ -1368,7 +1377,7 @@ ${t('sample.md.more')}
       const snap0 = snaps[0] as any
       const pageW = snap0?.pageW && snap0.pageW > 0 ? Number(snap0.pageW) : 12192000
       const pageH = snap0?.pageH && snap0.pageH > 0 ? Number(snap0.pageH) : 6858000
-      const hasRealPath = /^[A-Za-z]:[\\/]/.test(filePath) && /\.pptx?$/i.test(filePath)
+      const hasRealPath = isRealDiskPath(filePath) && /\.pptx?$/i.test(filePath)
       let target = filePath
       if (opts.forceDialog || !hasRealPath) {
         const baseName = filePath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || ''
@@ -1396,7 +1405,7 @@ ${t('sample.md.more')}
       const text = tab === 'markdown' ? mdContent : htmlContent
       const isTxt = tab === 'markdown' && /\.txt$/i.test(filePath)
       const ext = tab === 'markdown' ? (isTxt ? 'txt' : 'md') : 'html'
-      const hasRealPath = /^[A-Za-z]:[\\/]/.test(filePath) && filePath.toLowerCase().endsWith('.' + ext)
+      const hasRealPath = isRealDiskPath(filePath) && filePath.toLowerCase().endsWith('.' + ext)
       let target = filePath
       if (opts.forceDialog || !hasRealPath) {
         const baseName = filePath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || ''
@@ -1422,7 +1431,7 @@ ${t('sample.md.more')}
     // fmt 推断与通用“另存为”对话框之前，否则新建表格会按 docx 过滤器另存、
     // 甚至被 writeDocument 写成 docx（旧实现只判断 filePath 扩展名的遗留 bug）。
     if (tab === 'spreadsheet') {
-      const hasRealXlsxPath = /^[A-Za-z]:[\\/]/.test(filePath) && /\.xlsx?$/i.test(filePath)
+      const hasRealXlsxPath = isRealDiskPath(filePath) && /\.xlsx?$/i.test(filePath)
       let target = filePath
       if (opts.forceDialog || !hasRealXlsxPath) {
         const baseName = filePath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || ''
@@ -1449,7 +1458,7 @@ ${t('sample.md.more')}
       (filePath.toLowerCase().endsWith('.pdf') ? 'pdf' : 'docx')) as 'docx' | 'pdf'
 
     // 仅当用户通过本地“打开”得到真实磁盘路径时（含盘符），才允许“快速保存”覆盖
-    const hasRealPath = /^[A-Za-z]:[\\/]/.test(filePath)
+    const hasRealPath = isRealDiskPath(filePath)
     let target = filePath
     if (opts.forceDialog || !hasRealPath) {
       const baseName = filePath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || ''

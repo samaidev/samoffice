@@ -1029,19 +1029,23 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // 格式刷单击/双击的区分：浏览器双击会先触发两次 click 再触发 dblclick，
   // 若不处理会导致两次单击把 lock 态改乱、双击无法关闭。用短延时合并——单击延迟执行，
   // 若期间发生双击则取消单击，由 onDoubleClick 统一处理（进入/退出锁定）。
+  // round74（用户主诉①：格式刷有时不行）：源 marks 必须在【点击瞬间】捕获 ——
+  // 旧版在 220ms 定时器回调里才调 getActiveMarks()，此时用户往往已点进正文，
+  // 读到的是目标位置的空格式/目标自身格式，刷了等于没刷。
   const painterClickTimer = useRef<number | null>(null)
   const handlePainterClick = () => {
     if (painterClickTimer.current) return
+    const captured = getActiveMarks()
     painterClickTimer.current = window.setTimeout(() => {
       painterClickTimer.current = null
       // 单击：未激活则开启（非锁定），已激活则关闭
       if (formatPainterRef.current) setPainter(null)
-      else setPainter({ marks: getActiveMarks(), lock: false })
+      else setPainter({ marks: captured, lock: false })
     }, 220)
   }
   const handlePainterDouble = () => {
     if (painterClickTimer.current) { clearTimeout(painterClickTimer.current); painterClickTimer.current = null }
-    // 双击：已在锁定模式则关闭，否则进入锁定模式
+    // 双击：已在锁定模式则关闭，否则进入锁定模式（dblclick 即时捕获，无延时竞争）
     if (formatPainterRef.current?.lock) setPainter(null)
     else setPainter({ marks: getActiveMarks(), lock: true })
   }
@@ -2057,7 +2061,6 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
             const fp = formatPainterRef.current
             if (!fp) return null
             const names = Object.keys(fp.marks)
-            if (names.length === 0) return null // 源格式为空，无意义，跳过
             const sel = newState.selection
             if (sel instanceof NodeSelection) return null
             // 目标范围：拖选则取选区；仅光标（单击）则套用到光标所在文本块（段落），符合 Office 单击格式刷行为。
@@ -2073,11 +2076,23 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
             if (!ranges.length) return null
             let tr: any = newState.tr
             let added = 0
-            for (const name of names) {
-              const attrs = (fp.marks as any)[name]
-              const m = (schema.marks as any)[name]; if (!m) continue
-              for (const r of ranges) tr = tr.addMark(r.from, r.to, m.create(attrs || {}))
-              added++
+            if (names.length === 0) {
+              // round74（用户主诉①：格式刷有时不行）：源格式为空 = 复制"纯文本"格式，
+              // 旧版直接跳过（刷了没反应）。对齐 MS Word：清除目标范围的字符级格式
+              // （保留超链接），用户从无格式文本取刷子即可把目标刷回普通样式。
+              for (const name of Object.keys(schema.marks)) {
+                if (name === 'link') continue
+                const m = (schema.marks as any)[name]; if (!m) continue
+                for (const r of ranges) tr = tr.removeMark(r.from, r.to, m)
+                added++
+              }
+            } else {
+              for (const name of names) {
+                const attrs = (fp.marks as any)[name]
+                const m = (schema.marks as any)[name]; if (!m) continue
+                for (const r of ranges) tr = tr.addMark(r.from, r.to, m.create(attrs || {}))
+                added++
+              }
             }
             // 注意：appendTransaction 运行在 ProseMirror 应用 transaction 的同步流程中（DOM 处于中间态）。
             // 此处绝不能同步调用 React setState（setPainter），否则 React 重渲染会与 ProseMirror 竞争同一 DOM 子树，
