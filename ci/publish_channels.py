@@ -72,14 +72,17 @@ def upload_ms(file_path: Path, path_in_repo: str, repo: str) -> str:
         repo_id=repo,
         repo_type="model",
     )
-    # 用 tag 锁定 revision，避免 master 被后续版本覆盖后 URL 漂移
+    # 下载 URL 用 master：modelscope 的 repo 下载接口不解析 tag revision
+    # （Revision=v0.8.28 一律 404，只有 master 返回 206），而产物放在
+    # 版本化目录 v<version>/ 下，master 不会造成 URL 漂移。
+    # tag 仍然创建，方便在模型页按版本浏览。
     try:
         api.create_model_tag(model_id=repo, tag_name=path_in_repo.split("/")[0])
     except Exception:
         pass
     return (
         f"https://modelscope.cn/api/v1/models/{repo}/repo"
-        f"?Revision={path_in_repo.split('/')[0]}&FilePath={path_in_repo}"
+        f"?Revision=master&FilePath={path_in_repo}"
     )
 
 
