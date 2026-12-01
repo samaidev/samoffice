@@ -1472,6 +1472,8 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // 当前选中的 text_box 节点（用于浮动属性面板）
   const [activeTextBox, setActiveTextBox] = useState<{ node: any; pos: number } | null>(null)
   const [, setTick] = useState(0)
+  // round71 性能：上次 updateActiveState 的状态签名（没变化就不 setState，避免整组件重渲染）
+  const activeSigRef = useRef('')
   const [focused, setFocused] = useState(false)
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>('home')
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1637,6 +1639,9 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const [showRuler, setShowRuler] = useState<boolean>(() => readBool('samoffice_show_ruler'))
   const [showGridlines, setShowGridlines] = useState<boolean>(() => readBool('samoffice_show_gridlines'))
   const [showNavPane, setShowNavPane] = useState<boolean>(() => readBool('samoffice_show_nav'))
+  // 供 dispatchTransaction 闭包读取最新值（导航窗格直接渲染 viewRef 里的文档）
+  const showNavPaneRef = useRef(showNavPane)
+  showNavPaneRef.current = showNavPane
   const [splitWindow, setSplitWindow] = useState<boolean>(() => readBool('samoffice_split_win'))
   const persistBool = (key: string, v: boolean) => { try { localStorage.setItem(key, v ? '1' : '0') } catch { /* ignore */ } }
   const setShowRulerPersist = (v: boolean) => { persistBool('samoffice_show_ruler', v); setShowRuler(v) }
@@ -2383,40 +2388,24 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
         // 拼写检查装饰、选区变化等事务 docChanged=false，若也走 emit，
         // 会用 proseMirrorToUDM 的裸输出（只含 meta/blocks）覆盖 App 的 doc，
         // 把 protect / pageNumber 等文档级配置冲掉——这正是"设了密码保存后重开却没保护"的根因。
-        if (onChangeRef.current && tr.docChanged) {
-          const udm = proseMirrorToUDM(ns.doc, { pageNumber: pageNumberRef.current ?? undefined })
-          const overrides = stylesRef.current
-          if (Object.keys(overrides).length) {
-            ;(udm as any).styles = Object.keys(overrides).map((name) => ({ name, type: 'paragraph', props: overrides[name] }))
-          }
-          // 透传文档保护信息，避免编辑时丢失密码锁定配置
-          const curProtect = (documentRef.current as any)?.protect
-          if (curProtect) (udm as any).protect = curProtect
-          // proseMirrorToUDM 会把 meta 重置为 { title: 'Untitled' }（PM 文档里不含 meta），
-          // 直接回流会把原文档标题冲掉——保存后文件标题变成 Untitled。透传原 meta。
-          const curMeta = (documentRef.current as any)?.meta
-          if (curMeta) (udm as any).meta = curMeta
-          // 透传页面设置（纸张/方向/页边距/分栏），Go 写器据此输出 sectPr
-          ;(udm as any).pageSetup = pageSetupRef.current
-          lastEmittedRef.current = udm
-          onChangeRef.current(udm)
-        }
+        if (onChangeRef.current && tr.docChanged) scheduleEmit(ns)
         // round24 拼写检查改造：不再随文档变化自动检查（旧自动检查在公式文档上
         // 产生大量误报，且 spell 装饰事务曾与 onSpellCheck 形成 518ms 死循环拖垮
         // 表格交互）。拼写检查只由审阅页按钮手动触发。
         updateActiveState(ns)
         if (ns.doc.childCount !== pmBlockCount) setPmBlockCount(ns.doc.childCount)
+        // 脚注/批注只能随文档内容变化，纯选区/光标事务（占事务量大头）跳过两次全文档遍历
         // round54（用户报告：Word 脚注无法双击编辑）：按值稳定 —— 每个事务都产生
         // 新数组引用（内容没变），下游 footnotesByPage useMemo 依赖 footnotes 全部
         // 重算，页底脚注行随每次 selection 事务重渲染；双击的两击之间行节点被
         // React 替换（key=sectionPos 变化），第二击落点漂移到包装 div —— dblclick
         // 永远到不了行上。改为内容不变时保留旧引用（setComments 同理）。
-        try {
+        if (tr.docChanged) try {
           const fn = extractFootnotes(ns.doc)
           // round55：比较含样式字段（否则改样式后被判"相同"，页底行不刷新）
           setFootnotes(prev => (prev.length === fn.length && prev.every((p, i) => p.num === fn[i].num && p.text === fn[i].text && p.sectionPos === fn[i].sectionPos && p.refPos === fn[i].refPos && !!p.bold === !!fn[i].bold && !!p.italic === !!fn[i].italic && !!p.underline === !!fn[i].underline && (p.fontSize || 0) === (fn[i].fontSize || 0) && (p.color || '') === (fn[i].color || ''))) ? prev : fn)
         } catch (e) { /* ignore */ }
-        try {
+        if (tr.docChanged) try {
           const cm = extractComments(ns.doc)
           setComments(prev => (prev.length === cm.length && prev.every((p, i) => p.pos === cm[i].pos && p.text === cm[i].text && p.id === cm[i].id)) ? prev : cm)
         } catch (e) { /* ignore */ }
@@ -2640,7 +2629,12 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     try { setFootnotes(extractFootnotes(doc)) } catch (e) { /* ignore */ }
     try { setComments(extractComments(doc)) } catch (e) { /* ignore */ }
     lastEmittedRef.current = document
-    return () => { view.destroy(); viewRef.current = null; (window as any).__docJumpToWord = undefined }
+    return () => {
+      // 卸载时取消除尚未执行的合并 emit，避免向已卸载的父组件回调
+      if (emitTimerRef.current != null) { clearTimeout(emitTimerRef.current); emitTimerRef.current = null }
+      pendingEmitStateRef.current = null
+      view.destroy(); viewRef.current = null; (window as any).__docJumpToWord = undefined
+    }
   }, [])
 
   // 当外部（打开文件 / 新建文档）替换了 document prop 时，同步到编辑器视图。
@@ -2723,14 +2717,25 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
       if (n.type.name === 'bullet_list') inUl = true
       if (n.type.name === 'table') { isInTable = true; break }
     }
+    // Track if cursor is on an image or shape node (for float/wrap buttons)
+    const sel = state.selection
+    const selNode = sel instanceof NodeSelection ? sel.node : null
+    // round71 性能：这一函数每个事务都跑，旧版无条件 setState 十多次 + setTick，
+    // 也就是每个按键都把 5800 行的编辑器整颗重渲染一遍（即使只是普通文字输入、
+    // 功能区状态完全没变）。改为先算状态签名，没变化就跳过。
+    // 导航窗格例外：它直接渲染 viewRef.current 里的文档标题文本，需要每次刷新。
+    const sig = [
+      Array.from(marks).sort().join(','), JSON.stringify(attrs), f, sz, c, cs,
+      cellVa, numStyle, numStart, inOl, inUl, isInTable,
+      selNode ? selNode.type.name + ':' + sel.from : '',
+    ].join('\u0001')
+    if (sig === activeSigRef.current && !showNavPaneRef.current) return
+    activeSigRef.current = sig
     setInTable(isInTable); setActiveMarks(marks); setActiveAttrs(attrs); setActiveFont(f); setActiveFontSize(sz); setActiveColor(c); setActiveCharSpacing(cs)
     setCellVAlignState(cellVa)
     setActiveNumStyle(numStyle)
     setInOrderedList(inOl); setInBulletList(inUl)
     setActiveNumStart(numStart)
-    // Track if cursor is on an image or shape node (for float/wrap buttons)
-    const sel = state.selection
-    const selNode = sel instanceof NodeSelection ? sel.node : null
     setActiveIsImage(!!selNode && selNode.type.name === 'image')
     setActiveIsShape(!!selNode && selNode.type.name === 'text_box')
     setActiveTextBox(selNode && selNode.type.name === 'text_box' ? { node: selNode, pos: sel.from } : null)
@@ -3113,6 +3118,41 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
     if (curMeta) (out as any).meta = curMeta
     lastEmittedRef.current = out // 标记为自身 emit，避免同步 effect 误触发重建
     onChangeRef.current(out)
+  }
+
+  // round71 性能：把“每次文档变化 → 序列化 UDM → App setState → 整棵树重渲染”
+  // 合并到下一个宏任务。同一帧内的多个事务（IME 组合、粘贴+重分页、格式刷追加的
+  // 事务）只序列化/重渲染一次；任何后续用户操作（含 Ctrl+S）都发生在该
+  // 任务之后，拿到的一定是最新内容，不存在“保存少了几个字”的风险。
+  const pendingEmitStateRef = useRef<any>(null)
+  const emitTimerRef = useRef<number | null>(null)
+  const emitFromState = (ns: any) => {
+    if (!onChangeRef.current) return
+    const udm = proseMirrorToUDM(ns.doc, { pageNumber: pageNumberRef.current ?? undefined })
+    const overrides = stylesRef.current
+    if (Object.keys(overrides).length) {
+      ;(udm as any).styles = Object.keys(overrides).map((name) => ({ name, type: 'paragraph', props: overrides[name] }))
+    }
+    // 透传文档保护信息，避免编辑时丢失密码锁定配置
+    const curProtect = (documentRef.current as any)?.protect
+    if (curProtect) (udm as any).protect = curProtect
+    // proseMirrorToUDM 会把 meta 重置为 { title: 'Untitled' }，透传原 meta
+    const curMeta = (documentRef.current as any)?.meta
+    if (curMeta) (udm as any).meta = curMeta
+    // 透传页面设置（纸张/方向/页边距/分栏），Go 写器据此输出 sectPr
+    ;(udm as any).pageSetup = pageSetupRef.current
+    lastEmittedRef.current = udm
+    onChangeRef.current(udm)
+  }
+  const scheduleEmit = (ns: any) => {
+    pendingEmitStateRef.current = ns
+    if (emitTimerRef.current != null) return
+    emitTimerRef.current = window.setTimeout(() => {
+      emitTimerRef.current = null
+      const st = pendingEmitStateRef.current
+      pendingEmitStateRef.current = null
+      if (st) emitFromState(st)
+    }, 0)
   }
 
   // round46：focus 不产生滚动跳页。选择表格（CellSelection）后点功能区/编辑命令，

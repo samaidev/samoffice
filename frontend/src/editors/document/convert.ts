@@ -271,24 +271,44 @@ function inlineToPM(inlines: Inline[] | undefined, schema: Schema, comments?: Co
 }
 
 // ProseMirror → UDM 转换
+// 顶层块序列化缓存：ProseMirror 节点不可变，未改动的块在新 doc 里是同一个对象引用。
+// 每次按键都全量重算所有块（实测 500 段文档 6.5ms/次）是编辑卡顿的主因；
+// 命中缓存后只需重算真正改动的那几块。WeakMap 随节点一起回收，不长期占内存。
+const blockUdmCache = new WeakMap<Node, Block | null>()
+// 块的批注缓存：批注收集原本是整篇 descendants 遍历（10 万字符文档实测 ~2.7ms），
+// 跟块序列化一样可以按顶层块缓存，没改动的块直接复用。
+const blockCommentCache = new WeakMap<Node, Comment[]>()
+
 export function proseMirrorToUDM(doc: Node, opts?: { pageNumber?: PageNumberConfig }): Document {
   const blocks: Block[] = []
   doc.forEach((node) => {
-    const b = pmToBlock(node)
+    let b = blockUdmCache.get(node)
+    if (b === undefined) {
+      b = pmToBlock(node)
+      blockUdmCache.set(node, b)
+    }
     if (b) blocks.push(b)
   })
   const out: Document = { meta: { title: 'Untitled' }, blocks }
   // 批注：从 PM 文档收集 comment_mark 同步到 udm.comments（emitDoc/保存共用此路径，
-  // docx 导出据此写 word/comments.xml）
+  // docx 导出据此写 word/comments.xml）。按顶层块缓存，只扫描改动过的块。
   const comments: Comment[] = []
-  doc.descendants((node: any) => {
-    if (node.type.name === 'comment_mark') {
-      comments.push({
-        id: String(node.attrs.id || ''),
-        author: node.attrs.author || 'User',
-        content: node.attrs.text || '',
+  doc.forEach((node) => {
+    let list = blockCommentCache.get(node)
+    if (list === undefined) {
+      list = []
+      node.descendants((n: any) => {
+        if (n.type.name === 'comment_mark') {
+          list!.push({
+            id: String(n.attrs.id || ''),
+            author: n.attrs.author || 'User',
+            content: n.attrs.text || '',
+          })
+        }
       })
+      blockCommentCache.set(node, list)
     }
+    if (list.length) comments.push(...list)
   })
   if (comments.length) out.comments = comments
   if (opts && opts.pageNumber) out.pageNumber = opts.pageNumber
