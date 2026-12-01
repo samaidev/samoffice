@@ -370,6 +370,33 @@ function toggleMarkRanges(state: any, dispatch: any, mark: any, attrs?: Record<s
   dispatch(tr)
 }
 
+// 格式刷复制的“字符格式”范围（对齐 MS Word 的字符格式集合）。
+// 刻意不包含 link / comment_mark / insert_track / delete_track —— 这些是内容语义
+// 或审阅标记，不是格式，被格式刷清掉会破坏链接与修订记录。
+const PAINTER_MARK_NAMES = [
+  'bold', 'italic', 'underline', 'strikethrough', 'subscript', 'superscript',
+  'code', 'fontSize', 'fontFamily', 'textColor', 'highlight', 'charSpacing', 'wordArt',
+]
+
+// 对齐 MS Word：光标未选中任何文字时设置字号/字体，作用于光标所在的“词”；
+// 光标不在词内（行首、空白、空行）返回 null，调用方退回 storedMarks（供后续输入生效）。
+function wordRangeAtCaret(state: any): { from: number; to: number } | null {
+  const { empty, $from } = state.selection
+  if (!empty) return null
+  const parent = $from.parent
+  if (!parent.isTextblock) return null
+  const text: string = parent.textContent || ''
+  if (!text) return null
+  const pos = $from.parentOffset
+  const isWordChar = (ch: string) => /[\p{L}\p{N}_]/u.test(ch)
+  let s = pos, e = pos
+  while (s > 0 && isWordChar(text[s - 1])) s--
+  while (e < text.length && isWordChar(text[e])) e++
+  if (s === e) return null
+  const start = $from.start()
+  return { from: start + s, to: start + e }
+}
+
 // ============ 表格行/列选择插件（对齐 MS Word） ============
 // MS Word 交互：鼠标悬停在表格行首左侧边缘出现箭头，单击选中整行；
 // 悬停在首行顶部边缘出现下箭头，单击选中整列；按下后拖动可扩展多行/多列。
@@ -1059,6 +1086,10 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
       setPainter(null)
     }, 350)
   }
+  // 拖选标记：mousedown 到 mouseup 之间为 true。此期间 PM 会先派发
+  // “折叠光标”事务，格式刷若在此时套用会刷到起点段落并把单击模式提前解除
+  // （用户报告“格式刷有时候不行”的根因）。拖选期间跳过，mouseup 后补一次。
+  const painterDraggingRef = useRef(false)
   // Esc 退出格式刷锁定模式
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1090,9 +1121,19 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     if (!plain) {
       plain = v.state.doc.textBetween(sel.from, sel.to, '\n\n')
     }
-    try {
-      (window as any).runtime.SetClipboardHtml(html, plain)
-    } catch { /* ignore */ }
+    // 富文本剪贴板：Windows 由主进程写 CF_HTML（WebView2 里 execCommand 不可靠）；
+    // macOS(WKWebView)/Linux(WebKitGTK) 的原生 execCommand('copy') 会把 HTML 与纯文本
+    // 同时写进系统剪贴板，走 runtime 只能写纯文本 —— 这也是 mac 上右键复制后再粘回
+    // 编辑器会丢格式的原因。
+    let copied = false
+    if (!/Windows/i.test(navigator.userAgent)) {
+      try { copied = (document as any).execCommand('copy') !== false } catch { copied = false }
+    }
+    if (!copied) {
+      try {
+        (window as any).runtime.SetClipboardHtml(html, plain)
+      } catch { /* ignore */ }
+    }
     if (cut) { v.dispatch(v.state.tr.delete(sel.from, sel.to).scrollIntoView()) }
   }
   // 实测编辑器内容高度，用于让“页面”随内容自动增高，避免多页文档被裁切
@@ -2060,6 +2101,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
           appendTransaction: (_transactions: any, _oldState: any, newState: any) => {
             const fp = formatPainterRef.current
             if (!fp) return null
+            if (painterDraggingRef.current) return null // 拖选中：等 mouseup 落定选区后再套用
             const names = Object.keys(fp.marks)
             const sel = newState.selection
             if (sel instanceof NodeSelection) return null
@@ -2075,29 +2117,26 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
             }
             if (!ranges.length) return null
             let tr: any = newState.tr
-            let added = 0
-            if (names.length === 0) {
-              // round74（用户主诉①：格式刷有时不行）：源格式为空 = 复制"纯文本"格式，
-              // 旧版直接跳过（刷了没反应）。对齐 MS Word：清除目标范围的字符级格式
-              // （保留超链接），用户从无格式文本取刷子即可把目标刷回普通样式。
-              for (const name of Object.keys(schema.marks)) {
-                if (name === 'link') continue
-                const m = (schema.marks as any)[name]; if (!m) continue
-                for (const r of ranges) tr = tr.removeMark(r.from, r.to, m)
-                added++
-              }
-            } else {
-              for (const name of names) {
-                const attrs = (fp.marks as any)[name]
-                const m = (schema.marks as any)[name]; if (!m) continue
-                for (const r of ranges) tr = tr.addMark(r.from, r.to, m.create(attrs || {}))
-                added++
-              }
+            // 对齐 Word：格式刷复制的是“字符格式”——源格式里没有的字符格式必须从
+            // 目标移除（源格式为空 = 刷“纯文本”）。旧实现只加不缺，从纯文本刷到
+            // 加粗/有色文字上毫无变化，也就是用户说的“格式刷有时候不行”。
+            // round74 的版本遍历 schema.marks 全清（只跳过 link），会把批注标记与
+            // 修订标记（insert_track / delete_track）一起抹掉 —— 那是内容语义而非
+            // 格式，这里只清 PAINTER_MARK_NAMES 里列出的字符格式。
+            for (const name of PAINTER_MARK_NAMES) {
+              if (names.indexOf(name) >= 0) continue
+              const m = (schema.marks as any)[name]; if (!m) continue
+              for (const r of ranges) tr = tr.removeMark(r.from, r.to, m)
+            }
+            for (const name of names) {
+              const attrs = (fp.marks as any)[name]
+              const m = (schema.marks as any)[name]; if (!m) continue
+              for (const r of ranges) tr = tr.addMark(r.from, r.to, m.create(attrs || {}))
             }
             // 注意：appendTransaction 运行在 ProseMirror 应用 transaction 的同步流程中（DOM 处于中间态）。
             // 此处绝不能同步调用 React setState（setPainter），否则 React 重渲染会与 ProseMirror 竞争同一 DOM 子树，
             // 导致 "Failed to execute 'removeChild'" 崩溃。必须用 queueMicrotask 推迟到 DOM 更新完成之后。
-            if (added === 0) return null
+            if (tr.steps.length === 0) return null
             if (!fp.lock) schedulePainterClear()
             return tr
           },
@@ -2409,12 +2448,39 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
       handleDOMEvents: {
         focus: () => { setFocused(true); return false },
         blur: () => { setFocused(false); return false },
-        mouseup: () => {
+        mousedown: (view: any, e: any) => {
+          // 左键按下即进入“拖选可能”状态；只有格式刷激活时才需要跟踪
+          if (e.button === 0 && formatPainterRef.current) painterDraggingRef.current = true
+          return false
+        },
+        mouseup: (view: any, e: any) => {
           // round17：Mini 浮动工具栏已移除（干扰编辑），不再在选区时弹出
+          if (e.button === 0) {
+            const wasDragging = painterDraggingRef.current
+            painterDraggingRef.current = false
+            // 拖选期间被跳过的格式刷，在选区落定后补应用一次
+            if (wasDragging && formatPainterRef.current) {
+              window.setTimeout(() => {
+                const v2 = viewRef.current
+                if (!v2 || !formatPainterRef.current) return
+                // 仅改选区（内容不变）也会触发 appendTransaction，由插件统一套用格式
+                v2.dispatch(v2.state.tr.setSelection(v2.state.selection))
+              }, 0)
+            }
+          }
           return false
         },
         contextmenu: (view: any, e: any) => {
           e.preventDefault()
+          // 对齐 MS Word：在选区之外右键时先把插入点移到右键位置，否则“粘贴”
+          // 会写回上一次光标处，用户会以为右键菜单没生效。
+          try {
+            const cur = view.state.selection
+            const at = view.posAtCoords({ left: e.clientX, top: e.clientY })
+            if (at && at.pos != null && (cur.empty || at.pos < cur.from || at.pos > cur.to)) {
+              view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at.pos)))
+            }
+          } catch { /* 位置落在节点边界等极端情形，忽略 */ }
           const target = e.target as HTMLElement | null
           const box = (target && target.closest && target.closest('.text-box')) as HTMLElement | null
           contextMenuBoxRef.current = box
@@ -3564,8 +3630,16 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
     // 否则选区已有任意字体时 toggleMark 会误判为"已存在"而移除，导致第一次点击跳回默认、需点两次。
     const mark = m.create({ font })
     if (empty) {
-      const stored = state.storedMarks ? state.storedMarks.slice() : state.selection.$from.marks()
-      dispatch(state.tr.setStoredMarks([...stored.filter(mk => mk.type !== m), mark]))
+      // 对齐 Word：未选文字时字体作用于光标所在的词。旧实现只写 storedMarks，
+      // 而 storedMarks 会在下一次选区变化（点回正文）时被清掉 —— 用户看到
+      // “设置了字体没生效”。词外（行首/空白处）才退回 storedMarks。
+      const word = wordRangeAtCaret(state)
+      if (word) {
+        dispatch(state.tr.removeMark(word.from, word.to, m).addMark(word.from, word.to, mark))
+      } else {
+        const stored = state.storedMarks ? state.storedMarks.slice() : state.selection.$from.marks()
+        dispatch(state.tr.setStoredMarks([...stored.filter(mk => mk.type !== m), mark]))
+      }
     } else {
       // round46：表格多选逐格应用字体
       const tr = state.tr
@@ -3600,7 +3674,15 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
     }
     const mark = schema.marks.fontSize.create({ size })
     if (empty) {
-      // 无选区：存入 storedMarks，待下次输入生效（不在每次按键时抢占焦点）
+      // 对齐 Word：未选文字时字号作用于光标所在的词。旧实现只写 storedMarks，
+      // 而 storedMarks 会在下一次选区变化（点回正文）时被清掉 —— 用户看到
+      // “字号设置了没生效”。词外（行首/空白处）才退回 storedMarks，供后续输入使用。
+      const word = wordRangeAtCaret(state)
+      if (word) {
+        dispatch(state.tr.removeMark(word.from, word.to, schema.marks.fontSize).addMark(word.from, word.to, mark))
+        return
+      }
+      // 无词可套：存入 storedMarks，待下次输入生效（不在每次按键时抢占焦点）
       const stored = state.storedMarks ? state.storedMarks.slice() : state.selection.$from.marks()
       const filtered = stored.filter(m => m.type !== schema.marks.fontSize)
       dispatch(state.tr.setStoredMarks([...filtered, mark]))
