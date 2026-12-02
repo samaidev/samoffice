@@ -35,6 +35,10 @@ export interface PageFlowProps {
   /** 全量挂载（打印/页数≤6 时），跳过懒挂载 */
   mountAll?: boolean
   testId?: string
+  /** 每行纸张数（对齐 MS Word「多页」视图：一屏 2/3/4 页）。缺省 1 = 单列，打印路径不变 */
+  columns?: number
+  /** 外层 CSS zoom 缩放比（仅用于校正页码测量口径，缺省 1） */
+  measureScale?: number
 }
 
 interface CellGrid { cols: number; rows: number }
@@ -51,7 +55,11 @@ function gridFor(per: number): CellGrid {
 }
 
 export default function PageFlow(props: PageFlowProps) {
-  const { renderContent, contentH, paperW, paperH, pad, pages, perPage = 1, onCount, mountAll, testId } = props
+  const { renderContent, contentH, paperW, paperH, pad, pages, perPage = 1, onCount, mountAll, testId, columns = 1, measureScale = 1 } = props
+  // 外层用 CSS zoom 缩放时，getBoundingClientRect 返回的是缩放后像素，而 contentH 是
+  // 未缩放口径 —— 测量时除回缩放比，页码才不会随显示比例变多/变少。
+  const MZ = measureScale > 0 ? measureScale : 1
+  const cols = Math.max(1, Math.min(8, Math.floor(columns) || 1))
   const firstContentRef = useRef<HTMLDivElement>(null)
   const [total, setTotal] = useState(0)
 
@@ -69,7 +77,7 @@ export default function PageFlow(props: PageFlowProps) {
     // 异常时）。另加 2px 容差防临界整页多算一页。
     let visualH = 0
     try { visualH = el.getBoundingClientRect().height } catch { visualH = 0 }
-    const scaled = visualH > 1 ? visualH : el.scrollHeight * K
+    const scaled = (visualH > 1 ? visualH : el.scrollHeight * K) / MZ
     totalHRef.current = scaled
     const n = Math.max(1, Math.ceil((scaled - 2) / contentH))
     setTotal(prev => (prev === n ? prev : n))
@@ -132,7 +140,10 @@ export default function PageFlow(props: PageFlowProps) {
   const totalHRef = useRef(0)
 
   return (
-    <div data-testid={testId} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, padding: '4px 0 16px', width: paperW }}>
+    <div data-testid={testId} style={cols > 1
+      // 多列（一屏多页）：纸张卡按每行 N 张排列；单列保持原 flex 列，打印布局不变
+      ? { display: 'grid', gridTemplateColumns: `repeat(${cols}, ${paperW}px)`, justifyContent: 'center', alignItems: 'start', gap: 18, padding: '4px 0 16px' }
+      : { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, padding: '4px 0 16px', width: paperW }}>
       {/* 隐藏测量层：渲染一份全量内容测总高（不进视口） */}
       {cards.map((cardPages, ci) => {
         const isMounted = ci === 0 || !!mounted[ci] || mountThreshold === Infinity

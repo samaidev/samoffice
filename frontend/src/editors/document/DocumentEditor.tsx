@@ -7,7 +7,7 @@ import { schema, parseNumStyle, buildNumStyle } from './schema'
 import { createPaginationPlugin } from './pagination'
 import { keymap } from 'prosemirror-keymap'
 import { baseKeymap, toggleMark, setBlockType, wrapIn, splitBlockAs } from 'prosemirror-commands'
-import { history, undo, redo } from 'prosemirror-history'
+import { history, undo, redo, undoDepth, redoDepth } from 'prosemirror-history'
 import { inputRules, wrappingInputRule, textblockTypeInputRule } from 'prosemirror-inputrules'
 import { udmToProseMirror, proseMirrorToUDM } from './convert'
 import { BUILTIN_STYLES, BUILTIN_STYLE_MAP, AppStyle, StyleFormat, styleDefToFormat, outlineLevelFromName } from './styles'
@@ -22,7 +22,7 @@ import { CN_FONT_SIZES, resolveFontSizeInput } from '../../lib/cnFontSizes'
 import { PrintDialog, PAPER_SIZES } from '../../components/PrintDialog'
 import PageFlow from '../../components/PageFlow'
 import { Dropdown } from '../../components/Dropdown'
-import { Ruler } from '../../components/Ruler'
+import { Ruler, VerticalRuler } from '../../components/Ruler'
 import { MathEditorModal } from './MathEditorModal'
 import { TextBoxStylePanel } from './TextBoxStylePanel'
 import {
@@ -50,6 +50,8 @@ interface Props {
   initialUnlockHash?: string
   // 解锁/加锁成功时回传哈希，App 记入窗口快照（空串 = 已取消保护）
   onUnlockChange?: (hash: string) => void
+  // 功能区「保存」按钮：由 App 注入（与 Files > 保存 / Ctrl+S 走同一条路径）
+  onSave?: () => void
 }
 
 type RibbonTab = 'home' | 'insert' | 'layout' | 'review' | 'view'
@@ -474,6 +476,29 @@ function createTrailingParagraphPlugin() {
       if (last.type.name === 'text_box' || last.type.name === 'footnote_section') return null
       const pos = doc.content.size
       return newState.tr.insert(pos, newState.schema.nodes.paragraph.create()).setMeta('addToHistory', false)
+    },
+  })
+}
+
+// 撤销/重做按键兜底（对齐 MS Word）：ProseMirror 的 history 为空时（刚打开文档、
+// 切换标签回来、撤销到底之后），Mod-z 在编辑器 keymap 里返回 false，按键会落到
+// WebView 自带的可编辑区域 undo 管理器 —— 它回放的是浏览器自己缓存的旧 DOM 快照
+// （可能来自另一个文档），DOMObserver 再把整块 DOM 当成一次替换提交，正文就会变成
+// 用户说的「很奇怪的状态」。这里排在 keymap 之前：能撤销/重做照常交给 history，
+// 不能时直接吞掉按键，原生 undo 永远改写不到正文。
+function nativeUndoGuard() {
+  return new Plugin({
+    props: {
+      handleKeyDown(view, event) {
+        if (!(event.ctrlKey || event.metaKey) || event.altKey) return false
+        const k = event.key.toLowerCase()
+        if (k !== 'z' && k !== 'y') return false
+        const wantRedo = k === 'y' || event.shiftKey
+        const can = wantRedo ? redoDepth(view.state) > 0 : undoDepth(view.state) > 0
+        if (can) return false
+        event.preventDefault()
+        return true
+      },
     },
   })
 }
@@ -957,7 +982,7 @@ function extractFootnotes(doc: any): FootnoteData[] {
   return out
 }
 
-export function DocumentEditor({ document, spellErrors = [], onChange, onManualSpellCheck, spellChecking, zoom: zoomProp, onZoomChange, backend, onToast, initialUnlockHash, onUnlockChange }: Props) {
+export function DocumentEditor({ document, spellErrors = [], onChange, onManualSpellCheck, spellChecking, zoom: zoomProp, onZoomChange, backend, onToast, initialUnlockHash, onUnlockChange, onSave }: Props) {
   const { t, tf, lang } = useI18n()
 
   // 系统字体库 — 通过 queryLocalFonts() 补充系统已安装字体。
@@ -1019,9 +1044,9 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const hasSelection = () => {
     const v = viewRef.current
     if (!v) return false
-    const sel = v.state.selection
-    if (sel.empty) return false
-    return !(sel instanceof NodeSelection)
+    // 只要选区非空就算有选区。旧实现排除了 NodeSelection（图片/文本框/公式等原子节点），
+    // 选中图片时右键菜单的「复制/剪切」直接置灰不可点 —— 用户当成“复制按钮是坏的”。
+    return !v.state.selection.empty
   }
   // 读取选区/光标处生效的字符格式标记（供格式刷暂存）
   const getActiveMarks = (): Record<string, any> => {
@@ -1098,28 +1123,48 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+  // 把 DOM 选区重新对齐到 PM 选区 —— execCommand('copy') 复制的是【DOM 选区】，
+  // 而右键菜单按钮的 mousedown 会把编辑器焦点夺走、浏览器随即把 DOM 选区折叠成光标
+  // （旧实现就是在折叠后的空选区上执行 copy，用户看到的就是「右键复制是坏的」）。
+  const restoreDomSelection = (v: any, from: number, to: number): boolean => {
+    try {
+      const a = v.domAtPos(from)
+      const b = v.domAtPos(to)
+      const s = (window as any).getSelection()
+      if (!s || typeof s.setBaseAndExtent !== 'function') return false
+      s.setBaseAndExtent(a.node, a.offset, b.node, b.offset)
+      return true
+    } catch { return false }
+  }
   // 将当前选区序列化为 HTML 并写入系统剪贴板（HTML + 纯文本双格式）；cut=true 时同时删除选区
   const serializeSelectionToClipboard = (v: any, cut: boolean) => {
     const sel = v.state.selection
     if (sel.empty) return
-    // 优先用原生 DOM Selection 克隆选中片段，避免 ProseMirror DOMSerializer
-    // 在个别节点 toDOM 下触发 document.createElement 异常（见复制报错）。
+    // 以 ProseMirror 选区为准序列化（不依赖 DOM Selection：失焦后 DOM 选区不可靠）。
+    // 个别节点 toDOM 抛异常时再退回 DOM 克隆。
     let html = ''
     let plain = ''
     try {
-      const domSel = (window as any).getSelection()
-      if (domSel && domSel.rangeCount > 0) {
-        const range = domSel.getRangeAt(0)
-        const clone = range.cloneContents()
-        const div = (window as any).document.createElement('div')
-        div.appendChild(clone)
-        html = div.innerHTML
-        plain = range.toString()
-      }
-    } catch { /* ignore */ }
-    // 兜底：用 ProseMirror 文本区间取纯文本
-    if (!plain) {
-      plain = v.state.doc.textBetween(sel.from, sel.to, '\n\n')
+      const frag = DOMSerializer.fromSchema(schema).serializeFragment(sel.content())
+      const div = (window as any).document.createElement('div')
+      div.appendChild(frag)
+      html = div.innerHTML
+    } catch { /* 退回 DOM 克隆 */ }
+    try { plain = v.state.doc.textBetween(sel.from, sel.to, '\n\n') } catch { plain = '' }
+    if (!html) {
+      try {
+        const domSel = (window as any).getSelection()
+        if (domSel && domSel.rangeCount > 0) {
+          const range = domSel.getRangeAt(0)
+          if (!range.collapsed) {
+            const clone = range.cloneContents()
+            const div = (window as any).document.createElement('div')
+            div.appendChild(clone)
+            html = div.innerHTML
+            if (!plain) plain = range.toString()
+          }
+        }
+      } catch { /* ignore */ }
     }
     // 富文本剪贴板：Windows 由主进程写 CF_HTML（WebView2 里 execCommand 不可靠）；
     // macOS(WKWebView)/Linux(WebKitGTK) 的原生 execCommand('copy') 会把 HTML 与纯文本
@@ -1127,12 +1172,21 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     // 编辑器会丢格式的原因。
     let copied = false
     if (!/Windows/i.test(navigator.userAgent)) {
-      try { copied = (document as any).execCommand('copy') !== false } catch { copied = false }
+      try {
+        let domSel = (window as any).getSelection()
+        // 选区丢失/被折叠时按 PM 选区重建，再执行 copy
+        if (!domSel || domSel.rangeCount === 0 || domSel.isCollapsed) restoreDomSelection(v, sel.from, sel.to)
+        copied = (document as any).execCommand('copy') !== false
+      } catch { copied = false }
     }
     if (!copied) {
       try {
         (window as any).runtime.SetClipboardHtml(html, plain)
-      } catch { /* ignore */ }
+        copied = true
+      } catch { copied = false }
+      if (!copied) {
+        try { void (navigator as any).clipboard?.writeText?.(plain) } catch { /* ignore */ }
+      }
     }
     if (cut) { v.dispatch(v.state.tr.delete(sel.from, sel.to).scrollIntoView()) }
   }
@@ -1505,6 +1559,10 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // 避免 pm-host 兄弟条件渲染触发 React/ProseMirror removeChild 冲突）
   const [viewMode, setViewMode] = useState<'edit' | 'pages'>('edit')
   const [pagesViewCount, setPagesViewCount] = useState(1)
+  // 多页视图（对齐 MS Word「多页/一屏 N 页」）：每行页数 + 显示比例
+  const [pagesCols, setPagesCols] = useState(1)
+  const [pagesZoom, setPagesZoom] = useState(100)
+  const pagesWrapRef = useRef<HTMLDivElement | null>(null)
 
 
   const [inTable, setInTable] = useState(false)
@@ -1738,6 +1796,28 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const printPaperW = (st: any) => { const pp = PAPER_SIZES[st.paperSize] || PAPER_SIZES.A4; return (st.orientation === 'landscape' ? pp.h : pp.w) * 1.5 }
   const printPaperH = (st: any) => { const pp = PAPER_SIZES[st.paperSize] || PAPER_SIZES.A4; return (st.orientation === 'landscape' ? pp.w : pp.h) * 1.5 }
   const printContentH = (st: any) => Math.max(60, printPaperH(st) - (st.margins.top + st.margins.bottom) * 1.5)
+  // 多页视图的显示比例：对标 MS Word 打印预览/多页视图的「页宽」「整页」。
+  // 按当前每行页数与纸张尺寸把 N 页刚好装进窗口，算成百分比写到 pagesZoom。
+  const fitPages = (mode: 'width' | 'page', colsArg?: number) => {
+    const el = pagesWrapRef.current
+    if (!el) return
+    const cols = Math.max(1, colsArg ?? pagesCols)
+    const st = { paperSize: pageSize, orientation, margins: docPrintMargins } as any
+    const pw = printPaperW(st), ph = printPaperH(st)
+    const availW = Math.max(120, el.clientWidth - 32)
+    const availH = Math.max(120, el.clientHeight - 32)
+    const zW = availW / (cols * pw + (cols - 1) * 18)
+    const zH = availH / (ph + 34)
+    const z = mode === 'width' ? zW : Math.min(zW, zH)
+    setPagesZoom(Math.max(30, Math.min(200, Math.round(z * 100))))
+  }
+  // 进入多页视图 / 改变每行页数时自动适应宽度（MS Word 多页视图的默认行为）
+  useEffect(() => {
+    if (viewMode !== 'pages') return
+    const id = requestAnimationFrame(() => fitPages('width'))
+    return () => cancelAnimationFrame(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, pagesCols, pageSize, orientation, docMargins.top, docMargins.left])
   const printPad = (st: any) => ({ top: st.margins.top * 1.5, right: st.margins.right * 1.5, bottom: st.margins.bottom * 1.5, left: st.margins.left * 1.5 })
 
   // 克隆 .ProseMirror DOM → 带清理的预览内容节点（打印预览/拼版打印/多页预览共用）。
@@ -2028,6 +2108,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     const state = EditorState.create({
       doc,
       plugins: [
+        nativeUndoGuard(),
         keymap({ 'Mod-z': undo, 'Mod-y': redo, 'Mod-Shift-z': redo, 'Mod-b': toggleMark(schema.marks.bold), 'Mod-i': toggleMark(schema.marks.italic), 'Mod-u': toggleMark(schema.marks.underline), 'Mod-f': () => { setSearchOpen(true); return true },
           // 对齐 MS Word：光标在表格内时按 Esc 把光标移到表格之后（退出表格编辑）
           'Escape': (state, dispatch) => {
@@ -3305,8 +3386,10 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
       case 'codeBlock': setBlockType(schema.nodes.code_block)(v.state, v.dispatch); break
       case 'undo': undo(v.state, v.dispatch); break
       case 'redo': redo(v.state, v.dispatch); break
-      case 'copy': { focusNoJump(); serializeSelectionToClipboard(v, false); setShowContextMenu(false); break }
-      case 'cut': { focusNoJump(); serializeSelectionToClipboard(v, true); setShowContextMenu(false); break }
+      // 注意顺序：先复制再回焦 —— 旧实现先 focusNoJump()（会重建/折叠 DOM 选区），
+      // 再读 DOM 选区去序列化，导致右键「复制」拿到空内容（用户报告复制失效）。
+      case 'copy': { serializeSelectionToClipboard(v, false); setShowContextMenu(false); focusNoJump(); break }
+      case 'cut': { serializeSelectionToClipboard(v, true); setShowContextMenu(false); focusNoJump(); break }
       case 'paste': {
         // round63 修复（用户报告：Word 右键粘贴没用）：
         // 1) 旧 fallback 调用的 runtime.ClipboardGetText 在 Go 后端不存在 →
@@ -4262,6 +4345,8 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
               style={{ color: ribbonTab === tab.id ? 'var(--color-primary)' : 'var(--color-text-secondary)', borderBottom: ribbonTab === tab.id ? '2px solid var(--color-primary)' : '2px solid transparent', background: ribbonTab === tab.id ? 'var(--color-primary-50)' : 'transparent' }}>{tab.label}</button>
           ))}
         </div>
+        {/* 快速访问栏：保存（对齐 MS Office 标题栏上的保存按钮） */}
+        <button onClick={() => onSave?.()} data-testid="doc-save-btn" className="toolbar-btn flex-shrink-0" title={t('app.save') + ' (Ctrl+S)'} type="button">💾</button>
         <button onClick={() => setSearchOpen(!searchOpen)} data-testid="doc-search-toggle" className="toolbar-btn flex-shrink-0" title={t('doc.find') + ' (Ctrl+F)'} type="button">🔍</button>
         <button onClick={() => setTrackChanges(!trackChanges)} className={`toolbar-btn flex-shrink-0 ${trackChanges ? 'active' : ''}`} title={t('doc.trackChanges')} type="button">✏️</button>
         {/* Ribbon 整体折叠/展开（对齐 MS Office） */}
@@ -5167,7 +5252,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
           // 双击脚注行若落进空白带判定会触发「收起页间空白」，版面翻转、
           // 脚注行移位，双击编辑永远失败 —— 命中前先豁免。
           const t54 = e.target as HTMLElement
-          if (t54 && t54.closest && t54.closest('.doc-fn-overlay')) return
+          if (t54 && t54.closest && t54.closest('.doc-fn-overlay, .sam-vruler')) return
           const pr = pageRef.current
           if (!pr) return
           const rect = pr.getBoundingClientRect()
@@ -5205,7 +5290,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
           const v = viewRef.current
           if (!v) return
           const target = e.target as HTMLElement
-          if (target.closest && target.closest('.ProseMirror, .text-box, button, input, select, textarea, [contenteditable], .sam-ruler, .comment-card, .pm-table-clickbridge, .pm-table-clickproxy, .tableWrapper, .doc-fn-overlay')) return
+          if (target.closest && target.closest('.ProseMirror, .text-box, button, input, select, textarea, [contenteditable], .sam-ruler, .sam-vruler, .comment-card, .pm-table-clickbridge, .pm-table-clickproxy, .tableWrapper, .doc-fn-overlay')) return
           const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
           const zoomRatio = zoom / 100
           const below = e.clientY > rect.top + (docMargins.top * zoomRatio)
@@ -5515,6 +5600,38 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
           )}
           {/* 页脚（每页真实页码由纸页层按页码渲染，见上方 sheetsLayerRef 层） */}
         </div>
+
+        {/* 垂直标尺（对齐 MS Word）：每页左侧贴一条，厘米刻度 + 上下页边距灰带，
+            拖动边界即改页边距。与水平标尺同一个「标尺」开关控制（Word 也是单开关）。
+            绝对定位、不进入文档流，也不碰 ProseMirror 宿主容器的兄弟位置 ——
+            避免条件渲染引发的跨位置 reconcile（见 pm-host 注释）。 */}
+        {showRuler && visibleRects.map((p, i) => (
+          <div
+            key={`doc-vruler-${i}`}
+            style={{
+              position: 'absolute',
+              left: -26,
+              top: bodyTop + p.top,
+              width: 18,
+              height: p.height,
+              zIndex: 3,
+            }}
+          >
+            <VerticalRuler
+              height={p.height}
+              marginTop={docMargins.top}
+              marginBottom={docMargins.bottom}
+              scale={zoom / 100}
+              onChange={(next: { top?: number; bottom?: number }) =>
+                setDocMargins((m) => ({
+                  ...m,
+                  ...(next.top !== undefined ? { top: next.top } : null),
+                  ...(next.bottom !== undefined ? { bottom: next.bottom } : null),
+                }))
+              }
+            />
+          </div>
+        ))}
         </div>
         </div>
 
@@ -5847,10 +5964,33 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
         }}
         data-testid="word-pages-view"
       >
-        <div className="flex items-center justify-between px-4 py-2 border-b" style={{ borderColor: 'var(--color-border)', background: 'var(--color-surface)' }}>
+        <div className="flex items-center justify-between px-4 py-2 border-b flex-wrap gap-2" style={{ borderColor: 'var(--color-border)', background: 'var(--color-surface)' }}>
           <div className="flex items-center gap-3">
             <span className="text-sm font-semibold" style={{ color: 'var(--color-text)' }}>📄 {t('view.multiPagePreview')}</span>
             <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{tf('view.pagesTotal', `共 ${pagesViewCount} 页`, { n: pagesViewCount })}</span>
+          </div>
+          {/* 对齐 MS Word 多页视图：每行页数 + 显示比例 + 页宽/整页/100% */}
+          <div className="flex items-center gap-1">
+            <span className="text-xs mr-1" style={{ color: 'var(--color-text-muted)' }}>{tf('view.perRow', '每行页数', {})}</span>
+            {[1, 2, 3, 4].map(n => (
+              <button key={n} data-testid={`word-pages-cols-${n}`} onClick={() => setPagesCols(n)} type="button"
+                className="px-2 py-1 text-xs rounded-md"
+                style={{
+                  border: '1px solid var(--color-border)', minWidth: 26,
+                  background: pagesCols === n ? 'var(--color-primary)' : 'transparent',
+                  color: pagesCols === n ? 'white' : 'var(--color-text-secondary)',
+                }}>{n}</button>
+            ))}
+            <div className="toolbar-divider" />
+            <button onClick={() => setPagesZoom(z => Math.max(30, z - 10))} className="toolbar-btn" title={t('doc.zoomOut')} type="button">−</button>
+            <span data-testid="word-pages-zoom" className="text-xs" style={{ width: 44, textAlign: 'center', color: 'var(--color-text)' }}>{pagesZoom}%</span>
+            <button onClick={() => setPagesZoom(z => Math.min(200, z + 10))} className="toolbar-btn" title={t('doc.zoomIn')} type="button">+</button>
+            <button onClick={() => fitPages('width')} data-testid="word-pages-fit-width" type="button"
+              className="px-2 py-1 text-xs rounded-md" style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>{tf('view.fitWidth', '页宽', {})}</button>
+            <button onClick={() => fitPages('page')} data-testid="word-pages-fit-page" type="button"
+              className="px-2 py-1 text-xs rounded-md" style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>{tf('view.fitPage', '整页', {})}</button>
+            <button onClick={() => setPagesZoom(100)} data-testid="word-pages-zoom-100" type="button"
+              className="px-2 py-1 text-xs rounded-md" style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>100%</button>
           </div>
           <button
             data-testid="word-pages-back"
@@ -5859,16 +5999,21 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             style={{ background: 'var(--color-primary)', color: 'white' }}
           >← {t('view.backToEdit')}</button>
         </div>
-        <div className="flex-1 overflow-y-auto p-6 flex justify-center" data-testid="word-pages-wrap">
-          <PageFlow
-            testId="word-pages-flow"
-            renderContent={() => buildPrintClone({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
-            contentH={printContentH({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
-            paperW={printPaperW({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
-            paperH={printPaperH({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
-            pad={printPad({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
-            onCount={setPagesViewCount}
-          />
+        <div className="flex-1 overflow-auto" data-testid="word-pages-wrap" ref={pagesWrapRef}>
+          {/* CSS zoom 缩放整叠纸页（WebKit/Chromium 均支持，且参与布局 → 滚动区正确） */}
+          <div style={{ zoom: pagesZoom / 100, padding: 16, width: 'fit-content', margin: '0 auto' } as any}>
+            <PageFlow
+              testId="word-pages-flow"
+              columns={pagesCols}
+              measureScale={pagesZoom / 100}
+              renderContent={() => buildPrintClone({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
+              contentH={printContentH({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
+              paperW={printPaperW({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
+              paperH={printPaperH({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
+              pad={printPad({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
+              onCount={setPagesViewCount}
+            />
+          </div>
         </div>
       </div>
       {showMathModal && (

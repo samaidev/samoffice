@@ -5,6 +5,8 @@ interface Props {
   initialContent?: string
   mode: 'markdown' | 'html'
   onChange?: (content: string) => void
+  // 顶部工具栏「保存」按钮：由 App 注入（与 Files > 保存 / Ctrl+S 走同一条路径）
+  onSave?: () => void
 }
 
 type ViewMode = 'split' | 'editor' | 'preview'
@@ -16,7 +18,7 @@ interface TocItem {
   line: number
 }
 
-export function MarkdownHtmlEditor({ initialContent = '', mode, onChange }: Props) {
+export function MarkdownHtmlEditor({ initialContent = '', mode, onChange, onSave }: Props) {
   const { t } = useI18n()
   const [content, setContent] = useState(initialContent)
   const [viewMode, setViewMode] = useState<ViewMode>('split')
@@ -270,6 +272,7 @@ export function MarkdownHtmlEditor({ initialContent = '', mode, onChange }: Prop
             {mode === 'markdown' ? t('md.markdown') : t('md.html')}
           </span>
           <div className="flex-1" />
+          <button onClick={() => onSave?.()} data-testid="md-save-btn" className="toolbar-btn" title={t('app.save') + ' (Ctrl+S)'} type="button">💾</button>
           <div className="flex rounded-md overflow-hidden" style={{ border: '1px solid var(--color-border)' }}>
             {([
               { id: 'editor', label: t('md.edit'), icon: '✏️' },

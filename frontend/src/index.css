@@ -1136,6 +1136,22 @@ table td, table th {
   border-left: 9px solid #1d4ed8;
 }
 
+/* 垂直标尺（MS Word 打印布局左侧那条）：上下页边距拖拽手柄的悬停/拖动反馈 */
+.sam-vruler .vruler-handle::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 3px;
+  height: 2px;
+  border-radius: 1px;
+  background: transparent;
+}
+.sam-vruler .vruler-handle:hover::after,
+.sam-vruler .vruler-handle:active::after {
+  background: #4f46e5;
+}
+
 /* === 网格线 (gridlines) ===
    铺在每张纸页背景 (page-grid) 上，被纸页矩形裁剪，
    因此只铺满单张纸、不会跨页到页间空白。

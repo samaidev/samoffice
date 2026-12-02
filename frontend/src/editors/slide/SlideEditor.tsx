@@ -665,7 +665,7 @@ function MenuItem({ label, icon, onClick, disabled, danger }: any) {
   )
 }
 
-export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?: SlideData[]; onSlidesChange?: (slides: SlideData[]) => void }) {
+export function SlideEditor({ initialSlides, onSlidesChange, onSave }: { initialSlides?: SlideData[]; onSlidesChange?: (slides: SlideData[]) => void; onSave?: () => void }) {
   const { t, tf } = useI18n()
 
   // round73：占位符富文本 paras（sizePt EMU→画布 px 换算；spc/样式直存）
@@ -821,6 +821,25 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
 
   // round57：幻灯片浏览视图（概览网格）
   const [browseMode, setBrowseMode] = useState(false)
+  // 对齐 MS PowerPoint 幻灯片浏览：每行张数 + 显示比例（缩放后卡片可大可小）
+  const [browseCols, setBrowseCols] = useState(4)
+  const [browseZoom, setBrowseZoom] = useState(100)
+  const browseWrapRef = useRef<HTMLDivElement | null>(null)
+  // 「适应窗口」：按每行张数把卡片宽度算到刚好铺满
+  const fitBrowse = (colsArg?: number) => {
+    const el = browseWrapRef.current
+    if (!el) return
+    const cols = Math.max(1, colsArg ?? browseCols)
+    const avail = Math.max(200, el.clientWidth - 48)
+    const cardW = Math.floor((avail - (cols - 1) * 18) / cols)
+    setBrowseZoom(Math.max(20, Math.min(200, Math.round(cardW / 240 * 100))))
+  }
+  useEffect(() => {
+    if (!browseMode) return
+    const id = requestAnimationFrame(() => fitBrowse())
+    return () => cancelAnimationFrame(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [browseMode, browseCols])
   // round57：PPT 打印视图构建（打印预览 / 实际打印共用）—— 从 renderPreview 原样抽出。
   // renderPrint 始终提供：实际打印走纸张卡流（每版 slidesPerPage 张 + zoom 校准 + 分卡分页），
   // 修复此前实际打印永远只打当前画布（MS PPT 默认打印全部幻灯片）。
@@ -984,6 +1003,11 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
   // 撤销/重做历史栈
   const [past, setPast] = useState<Slide[][]>([])
   const [future, setFuture] = useState<Slide[][]>([])
+  // 撤销栈的同步镜像：连按 Ctrl+Z 时 state 还未重渲染，闭包里的 past/future 是旧值
+  // （旧实现会反复撤销同一条快照、把同一份当前值反复压入 future）。栈以 ref 为准，
+  // state 只用于按钮禁用态。
+  const pastRef = useRef<Slide[][]>(past); pastRef.current = past
+  const futureRef = useRef<Slide[][]>(future); futureRef.current = future
   // 文本输入合并：连续击键（<800ms 间隔）只压栈一次，undo 一次回退整段输入
   const lastTextRecordTs = useRef(0)
   // 注意：必须在调用时同步捕获快照。setPast 的 updater 是在渲染期才执行的，
@@ -992,7 +1016,9 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
   const recordHistory = () => {
     lastTextRecordTs.current = 0
     const snap = slidesRef.current
-    setPast(p => [...p, snap])
+    pastRef.current = [...pastRef.current, snap]
+    futureRef.current = []
+    setPast(pastRef.current)
     setFuture([])
   }
   const recordTextHistory = () => {
@@ -1003,19 +1029,25 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
   // 拖拽压栈标记：首次实际移动时压栈（避免纯点选产生冗余历史）
   const dragRecordedRef = useRef(false)
   const undo = () => {
-    if (!past.length) return
-    const prev = past[past.length - 1]
+    const p = pastRef.current
+    if (!p.length) return
+    const prev = p[p.length - 1]
     const cur = slidesRef.current
-    setPast(p => p.slice(0, -1))
-    setFuture(f => [cur, ...f])
+    pastRef.current = p.slice(0, -1)
+    futureRef.current = [cur, ...futureRef.current]
+    setPast(pastRef.current)
+    setFuture(futureRef.current)
     setSlides(prev)
   }
   const redo = () => {
-    if (!future.length) return
-    const next = future[0]
+    const f = futureRef.current
+    if (!f.length) return
+    const next = f[0]
     const cur = slidesRef.current
-    setFuture(f => f.slice(1))
-    setPast(p => [...p, cur])
+    futureRef.current = f.slice(1)
+    pastRef.current = [...pastRef.current, cur]
+    setFuture(futureRef.current)
+    setPast(pastRef.current)
     setSlides(next)
   }
 
@@ -2146,6 +2178,8 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
               style={{ color: ribbonTab === t.id ? 'var(--color-primary)' : 'var(--color-text-secondary)', borderBottom: ribbonTab === t.id ? '2px solid var(--color-primary)' : '2px solid transparent', background: ribbonTab === t.id ? 'var(--color-primary-50)' : 'transparent' }}>{t.label}</button>
           ))}
         </div>
+        {/* 快速访问栏：保存（对齐 MS Office 标题栏上的保存按钮） */}
+        <button onClick={() => onSave?.()} data-testid="slide-save-btn" className="toolbar-btn flex-shrink-0" title={t('app.save') + ' (Ctrl+S)'} type="button">💾</button>
         <span className="text-xs flex-shrink-0 px-2" data-testid="slide-page-indicator" style={{ color: 'var(--color-text-muted)' }}>{active + 1} / {slides.length}</span>
         {/* Ribbon 整体折叠/展开（对齐 MS Office） */}
         <button onClick={() => setRibbonCollapsedPersist(!ribbonCollapsed)} data-testid="ribbon-collapse" type="button"
@@ -2788,6 +2822,27 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
             <span className="text-sm font-semibold" style={{ color: 'var(--color-text)' }}>▦ {t('view.slideSorter')}</span>
             <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{tf('view.slidesTotal', `共 ${slides.length} 张`, { n: slides.length })}</span>
           </div>
+          {/* 对齐 MS PowerPoint 幻灯片浏览：每行张数 + 显示比例 + 适应窗口 */}
+          <div className="flex items-center gap-1">
+            <span className="text-xs mr-1" style={{ color: 'var(--color-text-muted)' }}>{tf('view.slidesPerRow', '每行张数', {})}</span>
+            {[2, 3, 4, 5, 6].map(n => (
+              <button key={n} data-testid={`ppt-browse-cols-${n}`} onClick={() => setBrowseCols(n)} type="button"
+                className="px-2 py-1 text-xs rounded-md"
+                style={{
+                  border: '1px solid var(--color-border)', minWidth: 26,
+                  background: browseCols === n ? 'var(--color-primary)' : 'transparent',
+                  color: browseCols === n ? 'white' : 'var(--color-text-secondary)',
+                }}>{n}</button>
+            ))}
+            <div className="toolbar-divider" />
+            <button onClick={() => setBrowseZoom(z => Math.max(20, z - 10))} className="toolbar-btn" title={t('slide.zoomOut')} type="button">−</button>
+            <span data-testid="ppt-browse-zoom" className="text-xs" style={{ width: 44, textAlign: 'center', color: 'var(--color-text)' }}>{browseZoom}%</span>
+            <button onClick={() => setBrowseZoom(z => Math.min(200, z + 10))} className="toolbar-btn" title={t('slide.zoomIn')} type="button">+</button>
+            <button onClick={() => fitBrowse()} data-testid="ppt-browse-fit" type="button"
+              className="px-2 py-1 text-xs rounded-md" style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>{tf('view.fitWindow', '适应窗口', {})}</button>
+            <button onClick={() => setBrowseZoom(100)} data-testid="ppt-browse-zoom-100" type="button"
+              className="px-2 py-1 text-xs rounded-md" style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>100%</button>
+          </div>
           <button
             data-testid="ppt-browse-back"
             onClick={() => setBrowseMode(false)}
@@ -2795,8 +2850,8 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
             style={{ background: 'var(--color-primary)', color: 'white' }}
           >← {t('view.backToEdit')}</button>
         </div>
-        <div className="flex-1 overflow-y-auto p-6" data-testid="ppt-browse-wrap">
-          <div className="grid gap-6" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))' }}>
+        <div className="flex-1 overflow-auto p-6" data-testid="ppt-browse-wrap" ref={browseWrapRef}>
+          <div className="grid" style={{ gridTemplateColumns: `repeat(${browseCols}, ${Math.round(240 * browseZoom / 100)}px)`, justifyContent: 'center', gap: 18 }}>
             {slides.map((sl, i) => (
               <div
                 key={sl.id}
@@ -2806,7 +2861,7 @@ export function SlideEditor({ initialSlides, onSlidesChange }: { initialSlides?:
                 style={{ borderColor: i === active ? 'var(--color-primary)' : 'var(--color-border)', background: 'var(--color-surface)' }}
               >
                 <div style={{ background: sl.bg }}>
-                  <SlideThumb slide={sl} deco={sl.deco} width={240} aspect={deckH / deckW} />
+                  <SlideThumb slide={sl} deco={sl.deco} width={Math.round(240 * browseZoom / 100)} aspect={deckH / deckW} />
                 </div>
                 <div className="flex items-center justify-between px-2 py-1">
                   <span className="text-xs" style={{ color: 'var(--color-text)' }}>{i + 1}. {sl.title || `Slide ${i + 1}`}</span>

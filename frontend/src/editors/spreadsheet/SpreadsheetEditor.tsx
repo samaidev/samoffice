@@ -76,6 +76,8 @@ interface Props {
   initialSheets?: SheetSnapshot[]
   // 编辑或切换 sheet 时把完整工作簿快照回传（供保存为 xlsx 使用）
   onSheetsChange?: (snapshot: SheetSnapshotOut[]) => void
+  // 功能区「保存」按钮：由 App 注入（与 Files > 保存 / Ctrl+S 走同一条路径）
+  onSave?: () => void
 }
 
 type RibbonTab = 'home' | 'insert' | 'data' | 'view' | 'picture' | 'chart'
@@ -646,7 +648,7 @@ function evalFormula(expr: string, data: Record<string, Cell>): number | string 
   }
 }
 
-export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, initialSheets, onSheetsChange }: Props) {
+export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, initialSheets, onSheetsChange, onSave }: Props) {
   const { t, tf, lang } = useI18n()
 
   // 初始 sheet 标签：有外部数据时按传入的 sheet 名，否则给默认两个空 sheet
@@ -688,6 +690,12 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   // 撤销 / 重做历史栈（针对当前工作表单元格数据）
   const [past, setPast] = useState<Record<string, Cell>[]>([])
   const [future, setFuture] = useState<Record<string, Cell>[]>([])
+  // 撤销栈的同步镜像：连续按 Ctrl+Z（同一帧内多次调用 undo）时，state 还没重渲染，
+  // 闭包里的 past/future 是旧值 —— 旧实现会反复弹出同一条快照、并把同一个“当前值”
+  // 反复压进 future，撤销一次只退一格却把 future 搞乱（用户说的“撤回到很奇怪的状态”）。
+  // 栈以 ref 为准，state 只用来驱动按钮禁用态。
+  const pastRef = useRef<Record<string, Cell>[]>(past); pastRef.current = past
+  const futureRef = useRef<Record<string, Cell>[]>(future); futureRef.current = future
   const HISTORY_LIMIT = 100
   const [dragging, setDragging] = useState(false)
   // Ctrl+拖拽追加区域 / 行列头拖拽多选的拖拽状态
@@ -1942,20 +1950,24 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     charts: Object.fromEntries(Object.entries(sheetChartsRef.current).map(([k, v]) => [Number(k), [...v]])) as Record<number, ChartSpec[]>,
   })
   const pushHistory = () => {
-    setPast(p => {
-      const np = [...p, JSON.parse(JSON.stringify(dataRef.current))]
-      if (np.length > HISTORY_LIMIT) np.shift()
-      return np
-    })
+    const np = [...pastRef.current, JSON.parse(JSON.stringify(dataRef.current))]
+    if (np.length > HISTORY_LIMIT) np.shift()
+    pastRef.current = np
+    futureRef.current = []
+    setPast(np)
     picPastRef.current = [...picPastRef.current, picSnapshot()].slice(-HISTORY_LIMIT)
     picFutureRef.current = []
     setFuture([])
   }
   const undo = () => {
-    if (past.length === 0) return
-    const prev = past[past.length - 1]
-    setFuture(f => [...f, JSON.parse(JSON.stringify(dataRef.current))])
-    setPast(past.slice(0, -1))
+    const p = pastRef.current
+    if (p.length === 0) return
+    const prev = p[p.length - 1]
+    const f = futureRef.current
+    futureRef.current = [...f, JSON.parse(JSON.stringify(dataRef.current))]
+    pastRef.current = p.slice(0, -1)
+    setFuture(futureRef.current)
+    setPast(pastRef.current)
     setData(prev)
     if (picPastRef.current.length) {
       picFutureRef.current = [...picFutureRef.current, picSnapshot()]
@@ -1965,10 +1977,13 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     }
   }
   const redo = () => {
-    if (future.length === 0) return
-    const next = future[future.length - 1]
-    setPast(p => [...p, JSON.parse(JSON.stringify(dataRef.current))])
-    setFuture(future.slice(0, -1))
+    const f = futureRef.current
+    if (f.length === 0) return
+    const next = f[f.length - 1]
+    futureRef.current = f.slice(0, -1)
+    pastRef.current = [...pastRef.current, JSON.parse(JSON.stringify(dataRef.current))]
+    setFuture(futureRef.current)
+    setPast(pastRef.current)
     setData(next)
     if (picFutureRef.current.length) {
       picPastRef.current = [...picPastRef.current, picSnapshot()]
@@ -3591,6 +3606,8 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
               style={{ color: ribbonTab === t.id ? 'var(--color-primary)' : 'var(--color-text-secondary)', borderBottom: ribbonTab === t.id ? '2px solid var(--color-primary)' : '2px solid transparent', background: ribbonTab === t.id ? 'var(--color-primary-50)' : 'transparent' }}>{t.label}</button>
           ))}
         </div>
+        {/* 快速访问栏：保存（对齐 MS Office 标题栏上的保存按钮） */}
+        <button onClick={() => onSave?.()} data-testid="sheet-save-btn" className="toolbar-btn flex-shrink-0" title={t('app.save') + ' (Ctrl+S)'} type="button">💾</button>
         <span className="text-xs flex-shrink-0 px-2" style={{ color: 'var(--color-text-muted)' }}>{rows} {t('sheet.rows')} × {cols} {t('sheet.cols')}</span>
         {/* Ribbon 整体折叠/展开（对齐 MS Office） */}
         <button onClick={() => setRibbonCollapsedPersist(!ribbonCollapsed)} data-testid="ribbon-collapse" type="button"

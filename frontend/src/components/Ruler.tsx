@@ -21,6 +21,11 @@ interface RulerProps {
 }
 
 type DragKind = 'left' | 'firstLine' | 'hanging' | 'right'
+type VDragKind = 'top' | 'bottom'
+
+// 垂直标尺宽度（px）与正文最小可保留高度，用于拖动页边距时夹取
+const VRULER_W = 18
+const MIN_CONTENT_PX = 96
 
 export function Ruler({ width, marginLeft, marginRight, indents, onChange }: RulerProps) {
   const dragRef = useRef<{
@@ -199,4 +204,145 @@ export function Ruler({ width, marginLeft, marginRight, indents, onChange }: Rul
 
 function round2(n: number) {
   return Math.round(n * 100) / 100
+}
+
+interface VerticalRulerProps {
+  height: number // 整页高度（px）
+  marginTop: number // 上页边距（px）
+  marginBottom: number // 下页边距（px）
+  scale?: number // 外层 CSS transform 缩放比（zoom/100），用于换算拖动距离
+  onChange: (next: { top?: number; bottom?: number }) => void
+}
+
+/**
+ * 垂直标尺（对齐 MS Word 打印布局）：贴在每页左侧，厘米刻度 + 上下页边距灰带，
+ * 拖动灰带边界即可改动上/下页边距（Word 同一交互）。
+ * 仅做视觉与边距拖动；段落缩进只在水平标尺上（与 Word 一致）。
+ */
+export function VerticalRuler({ height, marginTop, marginBottom, scale = 1, onChange }: VerticalRulerProps) {
+  const dragRef = useRef<{ kind: VDragKind; startY: number; startVal: number } | null>(null)
+
+  // 厘米刻度（自上而下）：每 1cm 一条短线，数字居中于厘米格内、每 2cm 标一次
+  const ticks: { pos: number; label?: string; center?: number }[] = []
+  const cmCount = Math.floor(height / CM_PX)
+  for (let i = 0; i <= cmCount; i++) {
+    const px = i * CM_PX
+    if (px > height) break
+    const showNum = i % 2 === 0 && (i + 1) * CM_PX <= height
+    ticks.push({ pos: px, label: showNum ? String(i) : undefined, center: showNum ? px + CM_PX / 2 : undefined })
+  }
+
+  const onPointerDown = useCallback(
+    (e: React.PointerEvent, kind: VDragKind) => {
+      e.preventDefault()
+      e.stopPropagation()
+      dragRef.current = { kind, startY: e.clientY, startVal: kind === 'top' ? marginTop : marginBottom }
+      ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
+    },
+    [marginTop, marginBottom],
+  )
+
+  const onPointerMove = useCallback(
+    (e: React.PointerEvent) => {
+      const d = dragRef.current
+      if (!d) return
+      // 外层可能被 zoom 缩放，屏幕位移需折算回布局像素
+      const dy = (e.clientY - d.startY) / (scale || 1)
+      if (d.kind === 'top') {
+        const max = Math.max(0, height - marginBottom - MIN_CONTENT_PX)
+        onChange({ top: Math.min(max, Math.max(0, Math.round(d.startVal + dy))) })
+      } else {
+        const max = Math.max(0, height - marginTop - MIN_CONTENT_PX)
+        onChange({ bottom: Math.min(max, Math.max(0, Math.round(d.startVal - dy))) })
+      }
+    },
+    [onChange, height, marginTop, marginBottom, scale],
+  )
+
+  const onPointerUp = useCallback((e: React.PointerEvent) => {
+    dragRef.current = null
+    try {
+      ;(e.target as HTMLElement).releasePointerCapture(e.pointerId)
+    } catch {
+      /* noop */
+    }
+  }, [])
+
+  const handle = (kind: VDragKind, pos: number, title: string) => (
+    <div
+      className="vruler-handle"
+      onPointerDown={(e) => onPointerDown(e, kind)}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      title={title}
+      style={{
+        position: 'absolute',
+        left: 0,
+        top: pos,
+        width: '100%',
+        height: 8,
+        marginTop: -4,
+        cursor: 'ns-resize',
+        zIndex: 5,
+      }}
+    />
+  )
+
+  return (
+    <div
+      className="sam-vruler"
+      onMouseDown={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      style={{
+        position: 'relative',
+        width: VRULER_W,
+        height,
+        background: 'var(--color-surface, #fff)',
+        border: '1px solid var(--color-border, #cbd5e1)',
+        borderRadius: 2,
+        userSelect: 'none',
+        overflow: 'hidden',
+      }}
+    >
+      {/* 上下页边距灰带 */}
+      <div style={{ position: 'absolute', left: 0, top: 0, width: '100%', height: marginTop, background: 'rgba(148,163,184,0.35)' }} />
+      <div style={{ position: 'absolute', left: 0, bottom: 0, width: '100%', height: marginBottom, background: 'rgba(148,163,184,0.35)' }} />
+
+      {/* 刻度线：贴在靠近页面的一侧（右缘） */}
+      {ticks.map((tk, i) => (
+        <div
+          key={`vtick-${i}`}
+          style={{ position: 'absolute', top: tk.pos, right: 0, width: 6, height: 1, background: '#cbd5e1' }}
+        />
+      ))}
+      {/* 数字：旋转 90°（自下而上读），居中于厘米格内 */}
+      {ticks.map((tk, i) =>
+        tk.label !== undefined && tk.center !== undefined ? (
+          <span
+            key={`vnum-${i}`}
+            style={{
+              position: 'absolute',
+              left: 0,
+              width: VRULER_W,
+              top: tk.center,
+              marginTop: -6,
+              transform: 'rotate(-90deg)',
+              transformOrigin: 'center',
+              textAlign: 'center',
+              fontSize: 9,
+              lineHeight: 1,
+              color: '#94a3b8',
+              pointerEvents: 'none',
+            }}
+          >
+            {tk.label}
+          </span>
+        ) : null,
+      )}
+
+      {/* 上/下页边距边界：拖动改页边距 */}
+      {handle('top', marginTop, '上边距')}
+      {handle('bottom', height - marginBottom, '下边距')}
+    </div>
+  )
 }

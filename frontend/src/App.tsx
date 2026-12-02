@@ -21,7 +21,7 @@ import { decideOpen } from './lib/openroute'
 type Tab = 'document' | 'spreadsheet' | 'slide' | 'markdown' | 'html' | 'pdf' | 'about'
 
 // 应用版本号（底部状态栏展示；发版时同步更新）
-const APP_VERSION = 'v0.8.29'
+const APP_VERSION = 'v0.8.30'
 // [err-report-v2] 暴露版本给 window —— index.html 的崩溃覆盖层报送时读取
 ;(window as any).samofficeVersion = APP_VERSION
 
@@ -2132,16 +2132,18 @@ ${t('sample.md.more')}
               onToast={showToast}
               initialUnlockHash={activeWindow?.unlockedHash}
               onUnlockChange={handleUnlockChange}
+              onSave={() => { void handleSave('', { forceDialog: false }) }}
             />
           )}
-          {tab === 'spreadsheet' && <SpreadsheetEditor key={`${activeWindowId}-${sheetEpoch}`} title={t('app.sheet1')} initialSheets={sheetInitial || undefined} onSheetsChange={setSheetSnapshot} />}
-          {tab === 'slide' && <SlideEditor key={`${activeWindowId}-${slideEpoch}`} initialSlides={slideInitial || undefined} onSlidesChange={handleSlideSnapshot} />}
+          {tab === 'spreadsheet' && <SpreadsheetEditor key={`${activeWindowId}-${sheetEpoch}`} title={t('app.sheet1')} initialSheets={sheetInitial || undefined} onSheetsChange={setSheetSnapshot} onSave={() => { void handleSave('', { forceDialog: false }) }} />}
+          {tab === 'slide' && <SlideEditor key={`${activeWindowId}-${slideEpoch}`} initialSlides={slideInitial || undefined} onSlidesChange={handleSlideSnapshot} onSave={() => { void handleSave('', { forceDialog: false }) }} />}
           {tab === 'markdown' && (
             <MarkdownHtmlEditor
               key={activeWindowId ?? 'md'}
               initialContent={mdContent}
               mode="markdown"
               onChange={setMdContent}
+              onSave={() => { void handleSave('', { forceDialog: false }) }}
             />
           )}
           {tab === 'html' && (
@@ -2150,6 +2152,7 @@ ${t('sample.md.more')}
               initialContent={htmlContent}
               mode="html"
               onChange={setHtmlContent}
+              onSave={() => { void handleSave('', { forceDialog: false }) }}
             />
           )}
           {tab === 'pdf' && <PdfViewer key={activeWindowId ?? 'pdf'} pdfOpenSignal={pdfOpenSignal} />}
