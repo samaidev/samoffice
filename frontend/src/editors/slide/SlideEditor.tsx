@@ -3,6 +3,9 @@ import { askText } from '../../lib/askText'
 import { useI18n } from '../../i18n'
 import { PrintDialog, PAPER_SIZES } from '../../components/PrintDialog'
 import { Dropdown } from '../../components/Dropdown'
+import ShareDialog from '../../components/ShareDialog'
+import { useDocShare } from '../../hooks/useDocShare'
+import { copyText } from '../../lib/clipboard'
 import { SlideData, SlideShape } from '../../lib/openroute'
 import { retextParas } from './retext'
 
@@ -665,7 +668,15 @@ function MenuItem({ label, icon, onClick, disabled, danger }: any) {
   )
 }
 
-export function SlideEditor({ initialSlides, onSlidesChange, onSave }: { initialSlides?: SlideData[]; onSlidesChange?: (slides: SlideData[]) => void; onSave?: () => void }) {
+export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShareEnabled, shareId, shareTitle, onToast }: {
+  initialSlides?: SlideData[]
+  onSlidesChange?: (slides: SlideData[]) => void
+  onSave?: () => void
+  remoteShareEnabled?: boolean
+  shareId?: string
+  shareTitle?: string
+  onToast?: (msg: string) => void
+}) {
   const { t, tf } = useI18n()
 
   // round73：占位符富文本 paras（sizePt EMU→画布 px 换算；spc/样式直存）
@@ -817,6 +828,61 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave }: { initial
       { id: 2, title: t('slide.contentSlide'), content: t('slide.contentPlaceholder'), bg: '#ffffff', layout: 'content', transition: '', notes: '', shapes: [], artTexts: [], animations: [] },
     ]
   })
+  // === 公网分享：把每页幻灯片导出为带背景的一节 HTML（标题/正文/形状文本可编辑） ===
+  const escShare = (s: string) => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c] as string))
+  const slideFieldText = (sl: Slide, field: 'title' | 'content'): string => {
+    const paras = field === 'title' ? sl.titleParas : sl.contentParas
+    if (paras && paras.length) return paras.map(p => (p.runs || []).map(r => r.text || '').join('')).join('\n')
+    return (field === 'title' ? sl.title : sl.content) || ''
+  }
+  const buildShareHTML = () => slides.map((sl, si) => {
+    const title = slideFieldText(sl, 'title')
+    const content = slideFieldText(sl, 'content')
+    const shapes = sl.shapes.map((sh, i) => (sh.text ? `<div data-shape="${i}" style="font-size:14px;margin:6px 0;color:#1f2937">${escShare(sh.text)}</div>` : '')).join('')
+    return `<section data-slide="${si}" style="background:${sl.bg || '#fff'};border-radius:10px;padding:24px;margin:0 0 16px;min-height:160px;box-shadow:0 1px 8px rgba(15,23,42,.08)">` +
+      (title ? `<h1 data-field="title" style="font-size:22px;margin:0 0 12px;color:#111827">${escShare(title)}</h1>` : '') +
+      (content ? `<div data-field="content" style="font-size:15px;line-height:1.7;white-space:pre-wrap;color:#374151">${escShare(content)}</div>` : '') +
+      shapes + '</section>'
+  }).join('')
+
+  // 分享页回写：按 data-slide / data-shape 索引把文本写回幻灯片
+  const applyShareHTML = (html: string) => {
+    const doc = new window.DOMParser().parseFromString(html, 'text/html')
+    const secs = Array.from(doc.querySelectorAll('section[data-slide]'))
+    if (!secs.length) return
+    setSlides(prev => prev.map((sl, i) => {
+      const sec = secs[i] as HTMLElement | undefined
+      if (!sec) return sl
+      const titleEl = sec.querySelector('[data-field="title"]')
+      const contentEl = sec.querySelector('[data-field="content"]')
+      const nextTitle = titleEl ? (titleEl.textContent || '') : sl.title
+      const nextContent = contentEl ? (contentEl.textContent || '') : sl.content
+      const shapes = sl.shapes.map((sh, j) => {
+        const el = sec.querySelector(`[data-shape="${j}"]`)
+        return el ? { ...sh, text: el.textContent || '' } : sh
+      })
+      // 有富文本段落时同步首段文本，避免保存后旧段落覆盖
+      const titleParas = sl.titleParas && sl.titleParas.length === 1
+        ? [{ ...sl.titleParas[0], runs: [{ ...(sl.titleParas[0].runs?.[0] || {}), text: nextTitle }] }]
+        : sl.titleParas
+      const contentParas = sl.contentParas && sl.contentParas.length === 1
+        ? [{ ...sl.contentParas[0], runs: [{ ...(sl.contentParas[0].runs?.[0] || {}), text: nextContent }] }]
+        : sl.contentParas
+      return { ...sl, title: nextTitle, content: nextContent, shapes, titleParas, contentParas }
+    }))
+    onToast?.(t('doc.shareApplied'))
+  }
+
+  const docShare = useDocShare({
+    enabled: remoteShareEnabled,
+    shareId: shareId || 'untitled-slide',
+    shareTitle: shareTitle || t('doc.shareUntitled'),
+    getHTML: buildShareHTML,
+    applyHTML: applyShareHTML,
+    onToast,
+    t,
+  })
+
   const [active, setActive] = useState(0)
 
   // round57：幻灯片浏览视图（概览网格）
@@ -943,6 +1009,36 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave }: { initial
     return first?.pageH && first.pageH > 0 ? Number(first.pageH) : DECK_H_169
   })
   const [zoom, setZoom] = useState(100)
+  // 窄屏（手机）自适应：把画布缩到屏幕宽度内，避免 808px 宽的幻灯片溢出可视区
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null)
+  const autoZoomRef = useRef<number | null>(null)
+  useEffect(() => {
+    let raf = 0
+    const fit = () => {
+      const el = canvasWrapRef.current
+      if (!el) return
+      if (window.innerWidth > 768) {
+        if (autoZoomRef.current != null) {
+          const prev = autoZoomRef.current
+          autoZoomRef.current = null
+          setZoom(prev)
+        }
+        return
+      }
+      if (autoZoomRef.current == null) autoZoomRef.current = zoom
+      const avail = Math.max(160, el.clientWidth - 16)
+      setZoom(Math.max(20, Math.min(100, Math.floor((avail / 808) * 100))))
+    }
+    const onResize = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(fit) }
+    fit()
+    window.addEventListener('resize', onResize)
+    // 容器自身尺寸变化（缩略图栏隐藏/展开、旋转屏）也要重新贴合
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null
+    if (ro && canvasWrapRef.current) ro.observe(canvasWrapRef.current)
+    return () => { cancelAnimationFrame(raf); window.removeEventListener('resize', onResize); ro?.disconnect() }
+    // zoom 只在首次挂载时作为恢复基准，不随缩放变化重跑
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const [autoPlay, setAutoPlay] = useState(false)
   const [autoPlaySec, setAutoPlaySec] = useState(5)
   const [presenting, setPresenting] = useState(false)
@@ -2180,6 +2276,14 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave }: { initial
         </div>
         {/* 快速访问栏：保存（对齐 MS Office 标题栏上的保存按钮） */}
         <button onClick={() => onSave?.()} data-testid="slide-save-btn" className="toolbar-btn flex-shrink-0" title={t('app.save') + ' (Ctrl+S)'} type="button">💾</button>
+        {remoteShareEnabled && (
+          <button onClick={docShare.openShare} data-testid="doc-share-btn" className="toolbar-btn flex-shrink-0" title={t('doc.share')} aria-label={t('doc.share')} type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" />
+              <path d="M8.6 10.7l6.8-4.4M8.6 13.3l6.8 4.4" />
+            </svg>
+          </button>
+        )}
         <span className="text-xs flex-shrink-0 px-2" data-testid="slide-page-indicator" style={{ color: 'var(--color-text-muted)' }}>{active + 1} / {slides.length}</span>
         {/* Ribbon 整体折叠/展开（对齐 MS Office） */}
         <button onClick={() => setRibbonCollapsedPersist(!ribbonCollapsed)} data-testid="ribbon-collapse" type="button"
@@ -2874,8 +2978,8 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave }: { initial
       </div>
       {/* 主体 */}
       <div className="flex flex-1 overflow-hidden min-h-0">
-        {/* 左侧缩略图 */}
-        <div className="w-40 lg:w-48 flex-shrink-0 overflow-auto p-2 border-r" style={{ background: 'var(--color-surface)', borderColor: 'var(--color-border)' }}>
+        {/* 左侧缩略图（窄屏隐藏，避免挤占幻灯片画布寬度） */}
+        <div className="hidden sm:block w-40 lg:w-48 flex-shrink-0 overflow-auto p-2 border-r" style={{ background: 'var(--color-surface)', borderColor: 'var(--color-border)' }}>
           <div className="flex items-center justify-between mb-2 px-1">
             <span className="text-xs font-semibold" style={{ color: 'var(--color-text-secondary)' }}>{t('slide.slides')}</span>
             <button onClick={addSlide} className="text-sm font-medium px-2 py-0.5 rounded" style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}>+</button>
@@ -2903,7 +3007,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave }: { initial
         </div>
 
         {/* 中间画布（高度随页面比例：宽 808 固定，高 = 808·pageH/pageW） */}
-        <div className="flex-1 flex items-center justify-center p-3 sm:p-6 overflow-auto min-h-0" style={{ background: 'var(--color-bg-alt)' }}>
+        <div ref={canvasWrapRef} className="flex-1 flex items-center justify-center p-3 sm:p-6 overflow-auto min-h-0" style={{ background: 'var(--color-bg-alt)' }}>
           {handoutView ? (
             /* round66：讲义母版视图（对齐 MS PPT「讲义母版」）—— A4 纵向纸张编辑卡：
                四占位符（日期左上/页眉右上/页脚左下/页码右下）+ 样式（字号/颜色），
@@ -3326,6 +3430,17 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave }: { initial
           </div>
         </div>
       )}
+
+      <ShareDialog
+        open={docShare.shareOpen}
+        info={docShare.shareInfo}
+        error={docShare.shareError}
+        busy={docShare.shareBusy}
+        onClose={docShare.closeShare}
+        onRegenerate={docShare.regenerate}
+        onCopy={copyText}
+        onToast={(m) => onToast?.(m)}
+      />
     </div>
   )
 }

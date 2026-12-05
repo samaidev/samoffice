@@ -3,6 +3,9 @@ import { askText } from '../../lib/askText'
 import { useI18n } from '../../i18n'
 import { CN_FONT_SIZES } from '../../lib/cnFontSizes'
 import { PrintDialog, PAPER_SIZES } from '../../components/PrintDialog'
+import ShareDialog from '../../components/ShareDialog'
+import { useDocShare } from '../../hooks/useDocShare'
+import { copyText } from '../../lib/clipboard'
 import PictureLayer from './PictureLayer'
 import PictureRibbon, { PicCommand } from './PictureRibbon'
 import PicturePane from './PicturePane'
@@ -78,6 +81,11 @@ interface Props {
   onSheetsChange?: (snapshot: SheetSnapshotOut[]) => void
   // 功能区「保存」按钮：由 App 注入（与 Files > 保存 / Ctrl+S 走同一条路径）
   onSave?: () => void
+  // === 公网分享（aitun.cc） ===
+  remoteShareEnabled?: boolean
+  shareId?: string
+  shareTitle?: string
+  onToast?: (msg: string) => void
 }
 
 type RibbonTab = 'home' | 'insert' | 'data' | 'view' | 'picture' | 'chart'
@@ -648,7 +656,7 @@ function evalFormula(expr: string, data: Record<string, Cell>): number | string 
   }
 }
 
-export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, initialSheets, onSheetsChange, onSave }: Props) {
+export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, initialSheets, onSheetsChange, onSave, remoteShareEnabled, shareId, shareTitle, onToast }: Props) {
   const { t, tf, lang } = useI18n()
 
   // 初始 sheet 标签：有外部数据时按传入的 sheet 名，否则给默认两个空 sheet
@@ -716,6 +724,71 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   // 上次「表格内复制」写入系统剪贴板的文本，用于区分内部复制与外部复制
   const lastCopyTextRef = useRef<string>('')
   const [sheets, setSheets] = useState(initialSheetList)
+
+  // === 公网分享：当前工作表导出为 HTML 表格（合并单元格用 rowSpan/colSpan 保留） ===
+  const escShare = (s: string) => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c] as string))
+  const buildShareHTML = () => {
+    if (!rows || !cols) return ''
+    const sheetName = sheets.find(s => s.active)?.name || sheets[0]?.name || 'Sheet1'
+    let out = `<section data-sheet="0" style="margin:0 0 26px">`
+    out += `<h2 style="font-size:16px;margin:0 0 10px">${escShare(sheetName)}</h2>`
+    out += '<table style="border-collapse:collapse;width:100%;font-size:14px">'
+    for (let r = 0; r < rows; r++) {
+      out += '<tr>'
+      for (let c = 0; c < cols; c++) {
+        const cell = data[`${r}-${c}`]
+        if (cell?.hiddenBy) continue
+        const mr = cell?.mergeRange
+        const span = mr ? ` rowspan="${mr.rowSpan}" colspan="${mr.colSpan}"` : ''
+        const style = [
+          'border:1px solid #cbd5e1', 'padding:4px 8px', 'vertical-align:top',
+          cell?.bold ? 'font-weight:700' : '',
+          cell?.italic ? 'font-style:italic' : '',
+          cell?.color ? `color:${cell.color}` : '',
+          cell?.bg ? `background:${cell.bg}` : '',
+          cell?.align ? `text-align:${cell.align}` : '',
+        ].filter(Boolean).join(';')
+        out += `<td${span} data-cell="${r}-${c}" style="${style}">${escShare(cell?.value ?? '')}</td>`
+      }
+      out += '</tr>'
+    }
+    return out + '</table></section>'
+  }
+
+  // 分享页回写：按 data-cell 坐标把文本写回当前工作表（只回写值，格式保持本地不变）
+  const applyShareHTML = (html: string) => {
+    const doc = new window.DOMParser().parseFromString(html, 'text/html')
+    const sec = doc.querySelector('section[data-sheet]')
+    if (!sec) return
+    const next: Record<string, Cell> = { ...data }
+    sec.querySelectorAll('td[data-cell]').forEach(td => {
+      const key = td.getAttribute('data-cell') || ''
+      if (!key) return
+      const text = (td.textContent || '').replace(/\u00a0/g, ' ')
+      const cur = next[key]
+      if (text === '') {
+        if (cur) {
+          const clone: Cell = { ...cur, value: '' }
+          if (!clone.bold && !clone.bg && !clone.color && !clone.formula && !clone.border) delete next[key]
+          else next[key] = clone
+        }
+      } else {
+        next[key] = { ...(cur || { value: '' }), value: text }
+      }
+    })
+    setData(next)
+    onToast?.(t('doc.shareApplied'))
+  }
+
+  const docShare = useDocShare({
+    enabled: remoteShareEnabled,
+    shareId: shareId || 'untitled-sheet',
+    shareTitle: shareTitle || title || t('doc.shareUntitled'),
+    getHTML: buildShareHTML,
+    applyHTML: applyShareHTML,
+    onToast,
+    t,
+  })
   const activeId = sheets.find(s => s.active)?.id ?? 1
   // 每个 sheet 的列宽（0 基列号 → px）、行高（仅当前会话生效，不持久化）、浮动图片与冻结锚点
   const [colWidths, setColWidths] = useState<Record<number, Record<number, number>>>(() => {
@@ -3608,6 +3681,14 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
         </div>
         {/* 快速访问栏：保存（对齐 MS Office 标题栏上的保存按钮） */}
         <button onClick={() => onSave?.()} data-testid="sheet-save-btn" className="toolbar-btn flex-shrink-0" title={t('app.save') + ' (Ctrl+S)'} type="button">💾</button>
+        {remoteShareEnabled && (
+          <button onClick={docShare.openShare} data-testid="doc-share-btn" className="toolbar-btn flex-shrink-0" title={t('doc.share')} aria-label={t('doc.share')} type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" />
+              <path d="M8.6 10.7l6.8-4.4M8.6 13.3l6.8 4.4" />
+            </svg>
+          </button>
+        )}
         <span className="text-xs flex-shrink-0 px-2" style={{ color: 'var(--color-text-muted)' }}>{rows} {t('sheet.rows')} × {cols} {t('sheet.cols')}</span>
         {/* Ribbon 整体折叠/展开（对齐 MS Office） */}
         <button onClick={() => setRibbonCollapsedPersist(!ribbonCollapsed)} data-testid="ribbon-collapse" type="button"
@@ -4866,6 +4947,17 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
         <span style={{ color: 'var(--color-border-strong)' }}>|</span>
         <span className="truncate max-w-[120px]">{getCell(active.r, active.c).value || t('sheet.empty')}</span>
       </div>
+
+      <ShareDialog
+        open={docShare.shareOpen}
+        info={docShare.shareInfo}
+        error={docShare.shareError}
+        busy={docShare.shareBusy}
+        onClose={docShare.closeShare}
+        onRegenerate={docShare.regenerate}
+        onCopy={copyText}
+        onToast={(m) => onToast?.(m)}
+      />
     </div>
   )
 }

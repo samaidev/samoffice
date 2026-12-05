@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, Fragment } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from 'react'
 import { askText } from '../../lib/askText'
 import { EditorState, NodeSelection, TextSelection, Plugin, PluginKey } from 'prosemirror-state'
 import { DOMSerializer, DOMParser as PMDOMParser } from 'prosemirror-model'
@@ -18,6 +18,8 @@ import { tableEditing, CellSelection, cellAround } from 'prosemirror-tables'
 import { DocTableView, createTableDragResizePlugin, autoFitTable, startRowDragSession } from './tablePlugins'
 import { createTableClickBridge } from './tableClickBridge'
 import { useI18n } from '../../i18n'
+import ShareDialog from '../../components/ShareDialog'
+import type { ShareInfo } from '../../components/ShareDialog'
 import { CN_FONT_SIZES, resolveFontSizeInput } from '../../lib/cnFontSizes'
 import { PrintDialog, PAPER_SIZES } from '../../components/PrintDialog'
 import PageFlow from '../../components/PageFlow'
@@ -52,6 +54,12 @@ interface Props {
   onUnlockChange?: (hash: string) => void
   // 功能区「保存」按钮：由 App 注入（与 Files > 保存 / Ctrl+S 走同一条路径）
   onSave?: () => void
+  // === 公网分享（aitun.cc） ===
+  /** 公网共享模式已开启时，文档右上角显示分享按钮 */
+  remoteShareEnabled?: boolean
+  /** 分享标识（一般用文件路径；未保存文档用窗口 id） */
+  shareId?: string
+  shareTitle?: string
 }
 
 type RibbonTab = 'home' | 'insert' | 'layout' | 'review' | 'view'
@@ -982,7 +990,7 @@ function extractFootnotes(doc: any): FootnoteData[] {
   return out
 }
 
-export function DocumentEditor({ document, spellErrors = [], onChange, onManualSpellCheck, spellChecking, zoom: zoomProp, onZoomChange, backend, onToast, initialUnlockHash, onUnlockChange, onSave }: Props) {
+export function DocumentEditor({ document, spellErrors = [], onChange, onManualSpellCheck, spellChecking, zoom: zoomProp, onZoomChange, backend, onToast, initialUnlockHash, onUnlockChange, onSave, remoteShareEnabled, shareId, shareTitle }: Props) {
   const { t, tf, lang } = useI18n()
 
   // 系统字体库 — 通过 queryLocalFonts() 补充系统已安装字体。
@@ -1536,13 +1544,14 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const [matchCount, setMatchCount] = useState(0)
   const [activeMatch, setActiveMatch] = useState(-1)
   const [zoomInternal, setZoomInternal] = useState<number>(() => {
-    try { const z = parseInt(localStorage.getItem('samoffice_zoom') || '100', 10); return isNaN(z) ? 100 : Math.max(50, Math.min(300, z)) } catch { return 100 }
+    try { const z = parseInt(localStorage.getItem('samoffice_zoom') || '100', 10); return isNaN(z) ? 100 : Math.max(20, Math.min(300, z)) } catch { return 100 }
   })
-  // r44：外部 zoomProp 异常值（<50 或 >300，如历史快照的 1）兜底 100，避免 scale(0.01)=1% 视图
+  // r44：外部 zoomProp 异常值（<20 或 >300，如历史快照的 1）兜底 100，避免 scale(0.01)=1% 视图
+  // 下限放到 20%：窄屏（手机）需要缩到 ~45% 才能让整页正文落在屏幕内
   const zoomRaw = zoomProp ?? zoomInternal
-  const zoom = Number.isFinite(zoomRaw) && zoomRaw >= 50 && zoomRaw <= 300 ? zoomRaw : 100
+  const zoom = Number.isFinite(zoomRaw) && zoomRaw >= 20 && zoomRaw <= 300 ? zoomRaw : 100
   const setZoom = (z: number) => {
-    const v = Math.max(50, Math.min(300, z))
+    const v = Math.max(20, Math.min(300, z))
     setZoomInternal(v)
     try { localStorage.setItem('samoffice_zoom', String(v)) } catch { /* ignore */ }
     if (onZoomChange) onZoomChange(v)
@@ -1689,12 +1698,190 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   }
   const anyPanelOpen = showShapePanel || showArtPanel || showColorPopup || showHighlightPopup || showShadingPopup || showBgColorPopup || showMathModal || showSymbolPanel
   // 护眼/背景色: white / #c7edcc (护眼绿) / #f5f5dc (豆沙) / #faf3e0 (米黄)
-  const [bgColor, setBgColor] = useState<string>(() => {
-    try { return localStorage.getItem('samoffice_bg_color') || '#ffffff' } catch { return '#ffffff' }
+  // 夜间模式：纸张保持接近白色（#f2f3f5，比纯白稍暗一点），与 Word「纸张颜色」及最终打印效果一致；
+  // 纸是浅色，所以暗色主题下正文文字固定用深色（见 index.css 的 [data-theme="dark"] .ProseMirror）。
+  const DARK_PAPER = '#f2f3f5'
+  const [isDarkTheme, setIsDarkTheme] = useState<boolean>(() => typeof window !== 'undefined' && window.document.documentElement.getAttribute('data-theme') === 'dark')
+  useEffect(() => {
+    const el = window.document.documentElement
+    const sync = () => setIsDarkTheme(el.getAttribute('data-theme') === 'dark')
+    const obs = new MutationObserver(sync)
+    obs.observe(el, { attributes: true, attributeFilter: ['data-theme'] })
+    sync()
+    return () => obs.disconnect()
+  }, [])
+  const [bgColorPref, setBgColorPref] = useState<string | null>(() => {
+    try { return localStorage.getItem('samoffice_bg_color') } catch { return null }
   })
-  const setBgColorPersist = (c: string) => { try { localStorage.setItem('samoffice_bg_color', c) } catch { /* ignore */ }; setBgColor(c) }
+  // 白纸在暗色主题下等同于「未选择」—— 避免历史遗留的 #ffffff 把夜间模式又变回白纸
+  const bgColor = bgColorPref && !(isDarkTheme && bgColorPref.toLowerCase() === '#ffffff')
+    ? bgColorPref
+    : (isDarkTheme ? DARK_PAPER : '#ffffff')
+  const setBgColorPersist = (c: string) => { try { localStorage.setItem('samoffice_bg_color', c) } catch { /* ignore */ }; setBgColorPref(c) }
+
+  // === 公网分享（只读 / 可编辑两个带 token 的地址） ===
+  const [shareOpen, setShareOpen] = useState(false)
+  const [shareInfo, setShareInfo] = useState<ShareInfo | null>(null)
+  const [shareError, setShareError] = useState('')
+  const [shareBusy, setShareBusy] = useState(false)
+  const shareVersionRef = useRef(0)
+  const lastPushedRef = useRef('')
+  const shareIdRef = useRef('doc')
+  shareIdRef.current = shareId || 'untitled'
+  const shareTitleRef = useRef('')
+  shareTitleRef.current = shareTitle || t('doc.shareUntitled')
+
+  const openShare = async () => {
+    setShareOpen(true)
+    setShareError('')
+    const api = (window as any).go?.main?.App
+    if (!api?.ShareDocument) {
+      setShareError(t('doc.shareNeedDesktop'))
+      return
+    }
+    const html = viewRef.current?.dom.innerHTML || ''
+    try {
+      const info = await api.ShareDocument(shareIdRef.current, shareTitleRef.current, html)
+      setShareInfo(info as ShareInfo)
+      shareVersionRef.current = Number((info as ShareInfo)?.version) || 0
+      lastPushedRef.current = html
+    } catch (e: any) {
+      setShareError(String(e?.message || e))
+    }
+  }
+
+  const regenerateShare = async () => {
+    const api = (window as any).go?.main?.App
+    if (!api?.ShareRegenerate) return
+    setShareBusy(true)
+    try {
+      const info = await api.ShareRegenerate(shareIdRef.current)
+      setShareInfo(info as ShareInfo)
+      shareVersionRef.current = Number((info as ShareInfo)?.version) || 0
+      onToast?.(t('doc.shareRegenDone'))
+    } catch (e: any) {
+      onToast?.(String(e?.message || e))
+    } finally {
+      setShareBusy(false)
+    }
+  }
+
+  // 远端 HTML 往返时浏览器会把颜色序列化成 rgb()，统一还原成 #rrggbb（与 UDM/docx 一致）
+  const normalizeColorHex = (c: string): string => {
+    const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(c || '')
+    if (!m) return c
+    return '#' + [m[1], m[2], m[3]].map(v => Number(v).toString(16).padStart(2, '0')).join('')
+  }
+  const normalizeShareNode = (node: any): any => {
+    const kids: any[] = []
+    node.forEach((ch: any) => kids.push(normalizeShareNode(ch)))
+    if (node.isText) {
+      const marks = node.marks.map((mk: any) => {
+        const attrs: any = { ...mk.attrs }
+        let changed = false
+        for (const key of ['color', 'background', 'bgColor', 'fill']) {
+          const val = attrs[key]
+          if (typeof val === 'string' && /^rgb/i.test(val)) {
+            attrs[key] = normalizeColorHex(val)
+            changed = true
+          }
+        }
+        return changed ? mk.type.create(attrs) : mk
+      })
+      return schema.text(node.text || '', marks)
+    }
+    return node.type.create(node.attrs, kids, node.marks)
+  }
+
+  // 把分享页上编辑的内容回写到编辑器（ProseMirror 按 html 重新解析）
+  const applyRemoteShareHTML = (html: string) => {
+    const v = viewRef.current
+    if (!v) return
+    try {
+      const wrap = window.document.createElement('div')
+      wrap.innerHTML = html
+      const schemaNow = v.state.schema
+      let parsed = normalizeShareNode(PMDOMParser.fromSchema(schemaNow).parse(wrap))
+
+      // 表格“格式类”属性（边框/垂直对齐/列宽/表对齐/表头）在 HTML 里没有可回读的等价表达，
+      // 这里按文档顺序从本地表格继承，避免远端回写一次就把表格样式洗成默认值。
+      const localTables: any[] = []
+      const localCells: any[] = []
+      v.state.doc.descendants((n: any) => {
+        if (n.type.name === 'table') localTables.push({ align: n.attrs.align || '' })
+        else if (n.type.name === 'table_cell') localCells.push(n.attrs)
+        return true
+      })
+      let tableIdx = 0
+      let cellIdx = 0
+      const mergeTableFormat = (node: any): any => {
+        const kids: any[] = []
+        node.forEach((ch: any) => kids.push(mergeTableFormat(ch)))
+        if (node.type.name === 'table') {
+          const loc = localTables[tableIdx++] || {}
+          return node.type.create({ ...node.attrs, align: node.attrs.align || loc.align || '' }, kids, node.marks)
+        }
+        if (node.type.name === 'table_cell' || node.type.name === 'table_header') {
+          const loc = localCells[cellIdx++] || {}
+          const attrs: any = { ...node.attrs }
+          for (const key of ['vAlign', 'borders', 'borderColor', 'colwidth', 'align', 'borderW', 'isHeader', 'rowspan']) {
+            const cur = attrs[key]
+            const empty = cur === '' || cur === null || cur === undefined || cur === 0 || cur === false
+            if (empty && loc[key] !== undefined && loc[key] !== '' && loc[key] !== null && loc[key] !== 0 && loc[key] !== false) {
+              attrs[key] = loc[key]
+            }
+          }
+          return node.type.create(attrs, kids, node.marks)
+        }
+        if (kids.length === 0 && node.isLeaf) return node
+        return node.type.create(node.attrs, kids, node.marks)
+      }
+      parsed = mergeTableFormat(parsed)
+
+      v.dispatch(v.state.tr.replaceWith(0, v.state.doc.content.size, parsed.content))
+      onToast?.(t('doc.shareApplied'))
+    } catch {
+      onToast?.(t('doc.shareApplyFailed'))
+    }
+  }
+
+  // 分享弹窗打开期间双向同步：先拉远程修改，本地有变化则推送新快照
+  useEffect(() => {
+    if (!shareOpen) return
+    const api = (window as any).go?.main?.App
+    if (!api?.ShareUpdates) return
+    let cancelled = false
+    const tick = async () => {
+      if (cancelled) return
+      try {
+        const up = await api.ShareUpdates(shareIdRef.current, shareVersionRef.current)
+        if (!cancelled && up && up.version > shareVersionRef.current && up.html) {
+          shareVersionRef.current = up.version
+          applyRemoteShareHTML(up.html)
+          lastPushedRef.current = viewRef.current?.dom.innerHTML || ''
+          return
+        }
+        const v = viewRef.current
+        if (!v || !api.ShareDocument) return
+        const html = v.dom.innerHTML
+        if (html && html !== lastPushedRef.current) {
+          const info = await api.ShareDocument(shareIdRef.current, shareTitleRef.current, html)
+          lastPushedRef.current = html
+          if (info?.readURL) {
+            setShareInfo(info as ShareInfo)
+            shareVersionRef.current = Math.max(shareVersionRef.current, Number(info.version) || 0)
+          }
+        }
+      } catch { /* 下一轮重试 */ }
+    }
+    const id = setInterval(tick, 3000)
+    return () => { cancelled = true; clearInterval(id) }
+  }, [shareOpen])
   // View 标签页: 标尺 / 网格线 / 导航窗口 / 拆分窗口 / 护眼模式（均持久化到 localStorage）
-  const [showRuler, setShowRuler] = useState<boolean>(() => readBool('samoffice_show_ruler'))
+  // 标尺默认开启；只有用户手动关闭过（localStorage 存了 '0'）才保持关闭
+  const [showRuler, setShowRuler] = useState<boolean>(() => {
+    try { return localStorage.getItem('samoffice_show_ruler') !== '0' } catch { return true }
+  })
   const [showGridlines, setShowGridlines] = useState<boolean>(() => readBool('samoffice_show_gridlines'))
   const [showNavPane, setShowNavPane] = useState<boolean>(() => readBool('samoffice_show_nav'))
   // 供 dispatchTransaction 闭包读取最新值（导航窗格直接渲染 viewRef 里的文档）
@@ -1822,7 +2009,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
 
   // 克隆 .ProseMirror DOM → 带清理的预览内容节点（打印预览/拼版打印/多页预览共用）。
   // round57 从 renderPreview 抽出：逻辑不变（清理编辑态装饰/分页位移/补 ProseMirror 类）。
-  const buildPrintClone = (st: any): React.ReactNode => {
+  const buildPrintClone = (st: any, textColor: string = '#000'): React.ReactNode => {
           // round56：打印选定区域 —— 页码范围选「选定区域」时只渲染选区快照，
           // 实际打印也只打印该片段（PrintDialog 选区打印容器）
           // 真实文档预览：克隆 .ProseMirror DOM（保留字号/加粗/表格/图片/公式/脚注等
@@ -1894,7 +2081,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
           // 测量口径与切片口径一致。Chrome/Edge(WebView2)/Safari/Firefox(126+)
           // 均已标准支持 zoom。
           return (
-            <div style={{ width: '100%', height: '100%', overflow: 'hidden', color: '#000' }}>
+            <div style={{ width: '100%', height: '100%', overflow: 'hidden', color: textColor }}>
               {/* 类必须放在【消费 innerHTML 的容器】上（clone 根类不会随
                * innerHTML 输出）—— ProseMirror 作用域样式（表格宽度/边框/
                * 居中）靠它生效（round28）。 */}
@@ -1917,6 +2104,34 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const [pwMm, phMm] = PAGE_SIZES_MM[pageSize] || PAGE_SIZES_MM.A4
   const pageWidthPx = mmToPx(orientation === 'landscape' ? phMm : pwMm)
   const pageHeightPx = mmToPx(orientation === 'landscape' ? pwMm : phMm)
+
+  // 窄屏（手机）自适应：把缩放降到整页宽度装进可视区，避免正文溢出左右边界。
+  // 只在窗口 ≤768px 时生效；回到宽屏时恢复进入窄屏前的缩放值。
+  const autoZoomRef = useRef<number | null>(null)
+  const autoFitZoom = useCallback(() => {
+    const el = leftScrollRef.current
+    if (!el) return
+    if (window.innerWidth > 768) {
+      if (autoZoomRef.current != null) {
+        const prev = autoZoomRef.current
+        autoZoomRef.current = null
+        setZoom(prev)
+      }
+      return
+    }
+    if (autoZoomRef.current == null) autoZoomRef.current = zoom
+    const avail = Math.max(160, el.clientWidth - 16)
+    const next = Math.max(20, Math.min(100, Math.floor((avail / pageWidthPx) * 100)))
+    if (next !== zoom) {
+      setZoomInternal(next)
+      if (onZoomChange) onZoomChange(next)
+    }
+  }, [pageWidthPx, zoom, onZoomChange])
+  useEffect(() => {
+    autoFitZoom()
+    window.addEventListener('resize', autoFitZoom)
+    return () => window.removeEventListener('resize', autoFitZoom)
+  }, [autoFitZoom])
   // 页面设置持久化：UDM.pageSetup（twips），保存/加载随文档走（此前纸张/页边距/分栏刷新即丢）
   const pageSetupRef = useRef<any>(null)
   pageSetupRef.current = {
@@ -2657,6 +2872,8 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
       },
     })
     viewRef.current = view; ;(window as any).__pmView = view
+    // 测试钩子：模拟分享页回写（与弹窗内轮询同一条路径），用于校验 HTML 往返保真度
+    ;(window as any).__applyShareHTML = (html: string) => applyRemoteShareHTML(html)
     // 拼写面板点击定位（App 层调用）：在文档中找 word 首次出现 → 选中 + 滚动 + 闪烁。
     // 返回 false 表示未找到（App 层提示）。挂在 window 上与 __pmView 同生命周期。
     // 注意：绝不能闭包捕获 view —— React StrictMode 双挂载时 cleanup 顺序不定，
@@ -5238,6 +5455,22 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
         className={`flex-1 overflow-auto ${showMarks ? 'show-edit-marks' : ''} ${(splitWindow || compareTarget) ? 'flex' : ''}`}
         style={{ background: 'var(--color-bg-alt)', position: 'relative', zIndex: 1, display: 'flex', alignItems: 'flex-start', justifyContent: 'center', flex: compareTarget ? '1 1 50%' : '1 1 auto', minWidth: 0, borderRight: compareTarget ? '2px solid var(--color-border)' : 'none', overflowAnchor: 'none' }}
       >
+      {/* 公网共享模式下的文档分享入口（右上角） */}
+      {remoteShareEnabled && (
+        <button
+          onClick={openShare}
+          data-testid="doc-share-btn"
+          title={t('doc.share')}
+          aria-label={t('doc.share')}
+          className="flex items-center justify-center rounded-full transition-all hover:scale-105"
+          style={{ position: 'absolute', top: 10, right: 16, zIndex: 40, width: 32, height: 32, background: 'var(--color-primary)', color: '#fff', boxShadow: '0 2px 10px rgba(15,23,42,0.25)', border: 'none', cursor: 'pointer' }}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" />
+            <path d="M8.6 10.7l6.8-4.4M8.6 13.3l6.8 4.4" />
+          </svg>
+        </button>
+      )}
       <div
         ref={pageRef}
         className="mx-auto animate-fade-in"
@@ -6006,7 +6239,8 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
               testId="word-pages-flow"
               columns={pagesCols}
               measureScale={pagesZoom / 100}
-              renderContent={() => buildPrintClone({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
+              paperBg={bgColor}
+              renderContent={() => buildPrintClone({ paperSize: pageSize, orientation, margins: docPrintMargins } as any, '#1f2937')}
               contentH={printContentH({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
               paperW={printPaperW({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
               paperH={printPaperH({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
@@ -6026,6 +6260,30 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
           onInsert={handleMathInsert}
         />
       )}
+      {/* 文档分享：只读 / 可编辑公网地址 + 复制 + 二维码 + 重新生成 token */}
+      <ShareDialog
+        open={shareOpen}
+        info={shareInfo}
+        error={shareError}
+        busy={shareBusy}
+        onClose={() => setShareOpen(false)}
+        onRegenerate={regenerateShare}
+        onCopy={async (text: string) => {
+          try {
+            if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true }
+          } catch { /* fallthrough */ }
+          try {
+            const ta = window.document.createElement('textarea')
+            ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0'
+            window.document.body.appendChild(ta); ta.focus(); ta.select()
+            const ok = window.document.execCommand('copy')
+            window.document.body.removeChild(ta)
+            return ok
+          } catch { return false }
+        }}
+        onToast={(m) => onToast?.(m)}
+      />
+
       {activeTextBox && (
         <TextBoxStylePanel
           node={activeTextBox.node}

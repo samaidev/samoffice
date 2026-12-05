@@ -24,6 +24,20 @@ const NUM_FMT_CLASS: Record<string, string> = {
 // 圈号类 numFmt：CSS 计数器无圈号形态，模板族改走 data-glyph 查表（同 circle-num）
 const ENCLOSING_FMTS = new Set(['decimalEnclosedCircle', 'decimalEnclosedCircleChinese', 'circle-num'])
 
+/** 把 CSS line-height 还原成 Word 的行距种类/数值。
+ * toDOM 只能写出 CSS，分享页回写/HTML 导入时需要反推，否则行距种类会退化成默认值。 */
+export function lineSpacingFromCss(lh: string): { lineSpacingKind: string; lineSpacingValue: number } {
+  const v = (lh || '').trim().toLowerCase()
+  if (!v) return { lineSpacingKind: '', lineSpacingValue: 0 }
+  if (v === '1') return { lineSpacingKind: 'single', lineSpacingValue: 0 }
+  if (v === '1.5') return { lineSpacingKind: '1.5', lineSpacingValue: 0 }
+  if (v === '2') return { lineSpacingKind: 'double', lineSpacingValue: 0 }
+  const n = parseFloat(v)
+  if (!Number.isFinite(n)) return { lineSpacingKind: '', lineSpacingValue: 0 }
+  if (v.endsWith('pt')) return { lineSpacingKind: 'exact', lineSpacingValue: n }
+  return { lineSpacingKind: 'multiple', lineSpacingValue: n }
+}
+
 /** round48：解析 UDM 样式串 → { numFmt, 前缀, 后缀, 是否圈号 }。
  * 支持 "numFmt|lvlText" 透传形式（如 chineseCounting|第%1章）；lvlText 中
  * 无 %1 时整体视为前缀（对齐 Go 端 numFmtOfStyle 的拆分规则）。 */
@@ -223,7 +237,16 @@ export const schema = new Schema({
           letterSpacing: dom.style.letterSpacing || '',
           rtl: dom.style.direction === 'rtl',
           outlineLevel: parseInt(dom.getAttribute('data-outline') || '') || 0,
-          columnSpan: 0, dropCap: false,
+          // Word 专有格式在 toDOM 里写成 CSS / data-*，这里按同样规则读回，
+          // 分享页回写与 HTML 导入才不会把行距种类、段落分页、命名样式、TOC 锚点洗掉。
+          ...lineSpacingFromCss(dom.style.lineHeight),
+          keepLines: dom.style.breakInside === 'avoid',
+          keepWithNext: dom.style.breakAfter === 'avoid',
+          pageBreakBefore: dom.style.breakBefore === 'page',
+          dropCap: dom.getAttribute('data-dropcap') === '1',
+          style: dom.getAttribute('data-style') || '',
+          id: dom.getAttribute('data-block-id') || '',
+          columnSpan: 0,
         })
       }]
     },
@@ -284,9 +307,34 @@ export const schema = new Schema({
         if (a.pageBreakBefore) domAttrs.class = 'pm-break-before'
         if (a.outlineLevel) domAttrs['data-outline'] = a.outlineLevel
         if (a.style) domAttrs['data-style'] = a.style
+        if (a.id) domAttrs['data-block-id'] = a.id
         return ['h' + node.attrs.level, domAttrs, 0]
       },
-      parseDOM: [1, 2, 3, 4, 5, 6].map((level) => ({ tag: `h${level}`, attrs: { level } }))
+      // 标题此前只解析 level，HTML 往返（分享页回写/导入）会丢掉全部段落级格式，
+      // 这里与 toDOM 对齐解析 inline style 与 data-*（标题缩进用 px，段落用 em）。
+      parseDOM: [1, 2, 3, 4, 5, 6].map((level) => ({
+        tag: `h${level}`,
+        getAttrs: (dom: HTMLElement) => ({
+          level,
+          id: dom.getAttribute('data-block-id') || '',
+          style: dom.getAttribute('data-style') || '',
+          align: dom.style.textAlign || '',
+          ...lineSpacingFromCss(dom.style.lineHeight),
+          indentLeft: dom.style.marginLeft.endsWith('px') ? Math.round(parseFloat(dom.style.marginLeft)) : 0,
+          indentRight: dom.style.marginRight.endsWith('px') ? Math.round(parseFloat(dom.style.marginRight)) : 0,
+          firstLine: dom.style.textIndent.endsWith('px') && !dom.style.textIndent.startsWith('-') ? Math.round(parseFloat(dom.style.textIndent)) : 0,
+          hanging: dom.style.textIndent.startsWith('-') ? Math.round(parseFloat(dom.style.textIndent.replace('-', ''))) : 0,
+          spaceBefore: parseInt(dom.style.marginTop) || 0,
+          spaceAfter: parseInt(dom.style.marginBottom) || 0,
+          shading: dom.style.backgroundColor || '',
+          letterSpacing: dom.style.letterSpacing || '',
+          rtl: dom.style.direction === 'rtl',
+          keepLines: dom.style.breakInside === 'avoid',
+          keepWithNext: dom.style.breakAfter === 'avoid',
+          pageBreakBefore: dom.style.breakBefore === 'page',
+          outlineLevel: parseInt(dom.getAttribute('data-outline') || '') || 0,
+        })
+      }))
     },
 
     // === 表格（P0 核心） ===

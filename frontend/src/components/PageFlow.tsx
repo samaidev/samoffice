@@ -39,6 +39,8 @@ export interface PageFlowProps {
   columns?: number
   /** 外层 CSS zoom 缩放比（仅用于校正页码测量口径，缺省 1） */
   measureScale?: number
+  /** 纸张底色（夜间模式用深色纸；打印路径保持白色） */
+  paperBg?: string
 }
 
 interface CellGrid { cols: number; rows: number }
@@ -55,7 +57,7 @@ function gridFor(per: number): CellGrid {
 }
 
 export default function PageFlow(props: PageFlowProps) {
-  const { renderContent, contentH, paperW, paperH, pad, pages, perPage = 1, onCount, mountAll, testId, columns = 1, measureScale = 1 } = props
+  const { renderContent, contentH, paperW, paperH, pad, pages, perPage = 1, onCount, mountAll, testId, columns = 1, measureScale = 1, paperBg = '#fff' } = props
   // 外层用 CSS zoom 缩放时，getBoundingClientRect 返回的是缩放后像素，而 contentH 是
   // 未缩放口径 —— 测量时除回缩放比，页码才不会随显示比例变多/变少。
   const MZ = measureScale > 0 ? measureScale : 1
@@ -155,7 +157,7 @@ export default function PageFlow(props: PageFlowProps) {
             data-testid={testId ? `${testId}-card` : undefined}
             className="print-paper"
             style={{
-              width: paperW, minHeight: paperH, background: '#fff', boxShadow: '0 4px 16px rgba(15,23,42,0.18)',
+              width: paperW, minHeight: paperH, background: paperBg, boxShadow: '0 4px 16px rgba(15,23,42,0.18)',
               padding: `${pad.top}px ${pad.right}px ${pad.bottom}px ${pad.left}px`, boxSizing: 'border-box',
               position: 'relative', flex: '0 0 auto',
             }}
@@ -168,10 +170,10 @@ export default function PageFlow(props: PageFlowProps) {
                   const flowP = Math.abs(p)
                   // 流片超出内容总高 → 空占位（内容不够填满最后一版）
                   if (p < 0 && (flowP - 1) * contentH > totalHRef.current) {
-                    return <div key={p} data-page={p} style={{ width: cellW, height: cellH, background: '#fafafa' }} />
+                    return <div key={p} data-page={p} style={{ width: cellW, height: cellH, background: paperBg }} />
                   }
                   return (
-                    <div key={p} data-page={p} style={{ width: cellW, height: cellH, overflow: 'hidden', position: 'relative', background: '#fff' }}>
+                    <div key={p} data-page={p} style={{ width: cellW, height: cellH, overflow: 'hidden', position: 'relative', background: paperBg }}>
                       <div
                         ref={ci === 0 && p === cardPages[0] ? firstContentRef : undefined}
                         style={{ transform: `scale(${K}) translateY(${-(flowP - 1) * contentH}px)`, transformOrigin: 'top left', width: innerW }}

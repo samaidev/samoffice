@@ -34,6 +34,8 @@ import (
 	"github.com/zai/samoffice/internal/parser/pptx"
 	"github.com/zai/samoffice/internal/parser/xlsx"
 	"github.com/zai/samoffice/internal/server/api"
+	"github.com/zai/samoffice/internal/share"
+	"github.com/zai/samoffice/internal/tunnel"
 	"go.uber.org/zap"
 )
 
@@ -48,6 +50,10 @@ type App struct {
 	userStore   *userdict.Store
 	httpPort    int
 	logger      *zap.Logger
+	// tunnel 管理 aitun.cc 公网代理（状态持久化 + 公网请求 token 校验）
+	tunnel *tunnel.Manager
+	// share 保存按文档的只读/可编辑分享快照（经隧道暴露为网页）
+	share *share.Registry
 	startupArgs []string
 	// startupMu 守护 startupArgs / externalOpen / frontendReady：macOS 的 OnFileOpen
 	// 可能在前端挂载前触发，需加锁避免数据竞争。
@@ -343,6 +349,8 @@ func NewApp() *App {
 		dictMgr:   dictMgr,
 		userStore: userStore,
 		logger:    logger,
+		tunnel:    tunnel.New(dataDir),
+		share:     share.New(),
 	}
 }
 
@@ -436,6 +444,77 @@ func (a *App) LearnWord(word, lang, source string) error {
 
 // HTTPPort 返回内嵌 HTTP 服务端口
 func (a *App) HTTPPort() int { return a.httpPort }
+
+// TunnelStatus 返回公网代理状态（是否启用/运行中、公网地址、带 token 的鉴权地址）
+func (a *App) TunnelStatus() tunnel.Info {
+	if a.tunnel == nil {
+		return tunnel.Info{}
+	}
+	return a.tunnel.Status()
+}
+
+// ShareDocument 把当前文档快照登记为公网分享，返回「只读 / 可编辑」两个带 token 的地址。
+// 需要先开启公网访问（aitun 隧道）。
+func (a *App) ShareDocument(id, title, html string) (share.Info, error) {
+	if a.tunnel == nil || a.share == nil {
+		return share.Info{}, fmt.Errorf("分享服务不可用")
+	}
+	st := a.tunnel.Status()
+	if st.URL == "" {
+		return share.Info{}, fmt.Errorf("请先在顶部网络图标里开启公网访问")
+	}
+	a.share.Upsert(id, title, html)
+	info, _ := a.share.URLs(id, st.URL)
+	return info, nil
+}
+
+// ShareRegenerate 重新生成该文档的只读/可编辑 token（旧链接立即失效）
+func (a *App) ShareRegenerate(id string) (share.Info, error) {
+	if a.tunnel == nil || a.share == nil {
+		return share.Info{}, fmt.Errorf("分享服务不可用")
+	}
+	st := a.tunnel.Status()
+	if st.URL == "" {
+		return share.Info{}, fmt.Errorf("请先在顶部网络图标里开启公网访问")
+	}
+	if _, ok := a.share.Regenerate(id); !ok {
+		return share.Info{}, fmt.Errorf("该文档尚未分享")
+	}
+	info, _ := a.share.URLs(id, st.URL)
+	return info, nil
+}
+
+// ShareUpdates 拉取分享页的编辑结果（since 之后的版本）
+func (a *App) ShareUpdates(id string, since int) share.Update {
+	if a.share == nil {
+		return share.Update{}
+	}
+	return a.share.Updates(id, since)
+}
+
+// TunnelEnable 启用 aitun.cc 临时代理，并把「启用」状态持久化（下次启动自动恢复）
+func (a *App) TunnelEnable() tunnel.Info {
+	if a.tunnel == nil {
+		return tunnel.Info{}
+	}
+	return a.tunnel.Start(a.httpPort)
+}
+
+// TunnelRegenerateToken 重新生成公网 API token（旧地址立即失效）
+func (a *App) TunnelRegenerateToken() tunnel.Info {
+	if a.tunnel == nil {
+		return tunnel.Info{}
+	}
+	return a.tunnel.RegenerateToken()
+}
+
+// TunnelDisable 停止临时代理，并持久化「未启用」状态
+func (a *App) TunnelDisable() tunnel.Info {
+	if a.tunnel == nil {
+		return tunnel.Info{}
+	}
+	return a.tunnel.Stop()
+}
 
 // GetStartupArgs 返回启动时传入的命令行参数（右键"打开方式"/命令行打开的文件路径）。
 // 仅返回看起来像文档的路径（以常见扩展名结尾），其余忽略。
@@ -596,6 +675,15 @@ func (a *App) startHTTPServer() {
 	r := gin.New()
 	r.Use(gin.Recovery())
 	r.Use(api.CORSMiddleware()) // 放行 Wails WebView 跨域请求，修复导出/另存为预检失败
+	// 公网（aitun 隧道）进来的请求必须带 ?token=...：临时公网地址本身对所有人可见，
+	// 只有掌握 token 的调用方才能通过 API 读写本机文件；本机直连不受影响。
+	if a.tunnel != nil {
+		r.Use(a.tunnel.Guard())
+	}
+	// 文档分享页（/s/{id}/{r|w}/{token}）：路径 token 自带鉴权
+	if a.share != nil {
+		a.share.Register(r)
+	}
 	h := api.New(a.registry, a.dictMgr)
 	h.Register(r)
 	r.GET("/api/doc/local", h.LocalFileOpen)
@@ -615,6 +703,15 @@ func (a *App) startHTTPServer() {
 	}()
 
 	a.logger.Info("HTTP server started", zap.Int("port", a.httpPort))
+
+	// 按上次退出时的状态自动恢复公网隧道（等本地服务就绪后再拉起客户端，
+	// 否则 aitun 会报 "local service not available" 直接退出）。
+	if a.tunnel != nil {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			a.tunnel.RestartIfEnabled(a.httpPort)
+		}()
+	}
 }
 
 func main() {

@@ -300,6 +300,17 @@ body {
   word-wrap: break-word;
   overflow-wrap: break-word;
 }
+
+/* 夜间模式的纸张是浅色（#f2f3f5），正文必须用深色文字，否则浅字压浅纸看不清。
+   与 MS Word 的「纸张颜色」一致：界面暗、纸张接近白、打印结果不变。 */
+[data-theme="dark"] .ProseMirror {
+  color: #1f2937;
+}
+/* 浅色纸张上的次级文字（引用、目录页码）也要换成深色，否则浅灰压白纸看不清 */
+[data-theme="dark"] .ProseMirror blockquote,
+[data-theme="dark"] .ProseMirror .sam-toc-page {
+  color: #475569;
+}
 .ProseMirror h1 {
   font-size: 30px;
   margin: 32px 0 16px;

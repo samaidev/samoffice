@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useI18n } from '../../i18n'
+import ShareDialog from '../../components/ShareDialog'
+import { useDocShare } from '../../hooks/useDocShare'
+import { copyText } from '../../lib/clipboard'
 
 interface Props {
   initialContent?: string
@@ -7,6 +10,11 @@ interface Props {
   onChange?: (content: string) => void
   // 顶部工具栏「保存」按钮：由 App 注入（与 Files > 保存 / Ctrl+S 走同一条路径）
   onSave?: () => void
+  // 公网分享（仅桌面端开启隧道时入口可见）
+  remoteShareEnabled?: boolean
+  shareId?: string
+  shareTitle?: string
+  onToast?: (msg: string) => void
 }
 
 type ViewMode = 'split' | 'editor' | 'preview'
@@ -18,7 +26,7 @@ interface TocItem {
   line: number
 }
 
-export function MarkdownHtmlEditor({ initialContent = '', mode, onChange, onSave }: Props) {
+export function MarkdownHtmlEditor({ initialContent = '', mode, onChange, onSave, remoteShareEnabled = false, shareId = '', shareTitle = '', onToast }: Props) {
   const { t } = useI18n()
   const [content, setContent] = useState(initialContent)
   const [viewMode, setViewMode] = useState<ViewMode>('split')
@@ -132,6 +140,42 @@ export function MarkdownHtmlEditor({ initialContent = '', mode, onChange, onSave
       setToc([])
     }
   }, [content, mode, renderMarkdown, renderHtml, extractToc])
+
+  // === 公网分享（md / txt / html）：快照直接取源文本，往返无损 ===
+  const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const buildShareHTML = useCallback(() => {
+    if (mode === 'html') {
+      // HTML 文件：分享渲染后的正文，回写时取容器 innerHTML
+      return `<div data-doc-html="1" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:15px;line-height:1.8;color:#1f2937">${renderHtml(content)}</div>`
+    }
+    return `<pre data-doc-source="1" style="white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14px;line-height:1.75;color:#1f2937">${escapeHtml(content)}</pre>`
+  }, [content, mode, renderHtml])
+
+  const applyShareHTML = useCallback((html: string) => {
+    try {
+      const doc = new window.DOMParser().parseFromString(html, 'text/html')
+      if (mode === 'html') {
+        const el = doc.querySelector('[data-doc-html]')
+        setContent(el ? el.innerHTML : doc.body.innerHTML)
+      } else {
+        const el = doc.querySelector('[data-doc-source]')
+        setContent(el ? (el.textContent || '') : doc.body.textContent || '')
+      }
+      onToast?.(t('doc.shareApplied'))
+    } catch {
+      onToast?.(t('doc.shareApplyFailed'))
+    }
+  }, [mode, onToast, t])
+
+  const { shareOpen, shareInfo, shareError, shareBusy, openShare, closeShare, regenerate } = useDocShare({
+    enabled: remoteShareEnabled,
+    shareId: shareId || 'markdown',
+    shareTitle: shareTitle || (mode === 'html' ? t('md.html') : t('md.markdown')),
+    getHTML: buildShareHTML,
+    applyHTML: applyShareHTML,
+    onToast,
+    t,
+  })
 
   // round63：右键菜单命令（作用于 textarea 选区；粘贴走 navigator.clipboard → execCommand 兜底）
   const applyMenuCmd = async (cmd: 'copy' | 'cut' | 'paste' | 'selectAll') => {
@@ -272,6 +316,9 @@ export function MarkdownHtmlEditor({ initialContent = '', mode, onChange, onSave
             {mode === 'markdown' ? t('md.markdown') : t('md.html')}
           </span>
           <div className="flex-1" />
+          {remoteShareEnabled && (
+            <button onClick={() => { void openShare() }} data-testid="doc-share-btn" className="toolbar-btn" title={t('doc.share')} aria-label={t('doc.share')} type="button">🔗</button>
+          )}
           <button onClick={() => onSave?.()} data-testid="md-save-btn" className="toolbar-btn" title={t('app.save') + ' (Ctrl+S)'} type="button">💾</button>
           <div className="flex rounded-md overflow-hidden" style={{ border: '1px solid var(--color-border)' }}>
             {([
@@ -388,6 +435,17 @@ export function MarkdownHtmlEditor({ initialContent = '', mode, onChange, onSave
           </div>
         </aside>
       )}
+
+      <ShareDialog
+        open={shareOpen}
+        info={shareInfo}
+        error={shareError}
+        busy={shareBusy}
+        onClose={closeShare}
+        onRegenerate={() => { void regenerate() }}
+        onCopy={copyText}
+        onToast={onToast || (() => {})}
+      />
     </div>
   )
 }

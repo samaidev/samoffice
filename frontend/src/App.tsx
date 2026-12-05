@@ -14,6 +14,7 @@ import { useI18n } from './i18n'
 import { usePopupAutoFlip } from './hooks/usePopupAutoFlip'
 import { Dropdown } from './components/Dropdown'
 import { ConfirmDialog } from './components/ConfirmDialog'
+import NetworkShareDialog from './components/NetworkShareDialog'
 import { AskTextHost } from './lib/askText'
 import type { ConfirmChoice } from './components/ConfirmDialog'
 import { decideOpen } from './lib/openroute'
@@ -21,7 +22,7 @@ import { decideOpen } from './lib/openroute'
 type Tab = 'document' | 'spreadsheet' | 'slide' | 'markdown' | 'html' | 'pdf' | 'about'
 
 // 应用版本号（底部状态栏展示；发版时同步更新）
-const APP_VERSION = 'v0.8.30'
+const APP_VERSION = 'v0.8.31'
 // [err-report-v2] 暴露版本给 window —— index.html 的崩溃覆盖层报送时读取
 ;(window as any).samofficeVersion = APP_VERSION
 
@@ -684,6 +685,23 @@ ${t('sample.md.more')}
   const [isMobile, setIsMobile] = useState(false)
   const [spellPanelOpen, setSpellPanelOpen] = useState(false)
   const [apiDialogOpen, setApiDialogOpen] = useState(false)
+  const [netDialogOpen, setNetDialogOpen] = useState(false)
+  // 公网共享模式（aitun 隧道）是否运行中 —— 运行中才在文档右上角露出分享按钮
+  const [remoteShareOn, setRemoteShareOn] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    const tick = async () => {
+      const api = (window as any).go?.main?.App
+      if (!api?.TunnelStatus) return
+      try {
+        const s = await api.TunnelStatus()
+        if (!cancelled) setRemoteShareOn(!!s?.running)
+      } catch { /* ignore */ }
+    }
+    void tick()
+    const id = setInterval(tick, 8000)
+    return () => { cancelled = true; clearInterval(id) }
+  }, [])
   const [apiDocText, setApiDocText] = useState('')
   const [apiLiveBase, setApiLiveBase] = useState('')
   const [dragOver, setDragOver] = useState(false)
@@ -737,10 +755,11 @@ ${t('sample.md.more')}
       else if (menuOpen) { setMenuOpen(false); e.preventDefault() }
       else if (spellPanelOpen) { setSpellPanelOpen(false); e.preventDefault() }
       else if (apiDialogOpen) { setApiDialogOpen(false); e.preventDefault() }
+      else if (netDialogOpen) { setNetDialogOpen(false); e.preventDefault() }
     }
     window.addEventListener('keydown', onEsc)
     return () => window.removeEventListener('keydown', onEsc)
-  }, [filesOpen, menuOpen, spellPanelOpen, apiDialogOpen])
+  }, [filesOpen, menuOpen, spellPanelOpen, apiDialogOpen, netDialogOpen])
 
   // 主题应用
   useEffect(() => {
@@ -2036,6 +2055,23 @@ ${t('sample.md.more')}
           <span style={{ letterSpacing: '0.02em' }}>API</span>
         </button>
 
+        {/* 公网访问：开关 aitun.cc 临时代理，展示带 token 的鉴权地址 + 二维码 */}
+        <button
+          onClick={() => setNetDialogOpen(true)}
+          data-testid="api-net-btn"
+          data-tooltip={t('app.netIconTitle')}
+          aria-label={t('app.netIconTitle')}
+          className="px-2 py-1 text-xs font-semibold rounded-md flex items-center gap-1 flex-shrink-0 transition-all hover:bg-white/25"
+          style={{ background: 'rgba(255,255,255,0.15)', color: 'white', border: '1px solid rgba(255,255,255,0.25)', ['--wails-draggable' as any]: 'no-drag' }}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M3 12h18" />
+            <path d="M12 3c2.6 2.8 2.6 15.2 0 18" />
+            <path d="M12 3c-2.6 2.8-2.6 15.2 0 18" />
+          </svg>
+        </button>
+
         {/* 拼写错误徽章 */}
         {spellErrors.length > 0 && (
           <button
@@ -2133,10 +2169,36 @@ ${t('sample.md.more')}
               initialUnlockHash={activeWindow?.unlockedHash}
               onUnlockChange={handleUnlockChange}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
+              remoteShareEnabled={remoteShareOn}
+              shareId={filePath || `untitled-${activeWindowId ?? 'default'}`}
+              shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
             />
           )}
-          {tab === 'spreadsheet' && <SpreadsheetEditor key={`${activeWindowId}-${sheetEpoch}`} title={t('app.sheet1')} initialSheets={sheetInitial || undefined} onSheetsChange={setSheetSnapshot} onSave={() => { void handleSave('', { forceDialog: false }) }} />}
-          {tab === 'slide' && <SlideEditor key={`${activeWindowId}-${slideEpoch}`} initialSlides={slideInitial || undefined} onSlidesChange={handleSlideSnapshot} onSave={() => { void handleSave('', { forceDialog: false }) }} />}
+          {tab === 'spreadsheet' && (
+            <SpreadsheetEditor
+              key={`${activeWindowId}-${sheetEpoch}`}
+              title={t('app.sheet1')}
+              initialSheets={sheetInitial || undefined}
+              onSheetsChange={setSheetSnapshot}
+              onSave={() => { void handleSave('', { forceDialog: false }) }}
+              remoteShareEnabled={remoteShareOn}
+              shareId={`${filePath || 'untitled'}-sheet-${activeWindowId ?? 'default'}`}
+              shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
+              onToast={showToast}
+            />
+          )}
+          {tab === 'slide' && (
+            <SlideEditor
+              key={`${activeWindowId}-${slideEpoch}`}
+              initialSlides={slideInitial || undefined}
+              onSlidesChange={handleSlideSnapshot}
+              onSave={() => { void handleSave('', { forceDialog: false }) }}
+              remoteShareEnabled={remoteShareOn}
+              shareId={`${filePath || 'untitled'}-slide-${activeWindowId ?? 'default'}`}
+              shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
+              onToast={showToast}
+            />
+          )}
           {tab === 'markdown' && (
             <MarkdownHtmlEditor
               key={activeWindowId ?? 'md'}
@@ -2144,6 +2206,10 @@ ${t('sample.md.more')}
               mode="markdown"
               onChange={setMdContent}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
+              remoteShareEnabled={remoteShareOn}
+              shareId={`${filePath || 'untitled'}-md-${activeWindowId ?? 'default'}`}
+              shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
+              onToast={showToast}
             />
           )}
           {tab === 'html' && (
@@ -2153,6 +2219,10 @@ ${t('sample.md.more')}
               mode="html"
               onChange={setHtmlContent}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
+              remoteShareEnabled={remoteShareOn}
+              shareId={`${filePath || 'untitled'}-html-${activeWindowId ?? 'default'}`}
+              shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
+              onToast={showToast}
             />
           )}
           {tab === 'pdf' && <PdfViewer key={activeWindowId ?? 'pdf'} pdfOpenSignal={pdfOpenSignal} />}
@@ -2319,6 +2389,14 @@ ${t('sample.md.more')}
           </div>
         </div>
       )}
+
+      {/* 公网访问弹窗：aitun.cc 临时代理开关 + 带 token 鉴权地址 + 二维码 */}
+      <NetworkShareDialog
+        open={netDialogOpen}
+        onClose={() => setNetDialogOpen(false)}
+        onCopy={copyTextToClipboard}
+        onToast={showToast}
+      />
 
       {/* 应用内文本输入框：替代 WKWebView 不支持的 window.prompt */}
       <AskTextHost />
