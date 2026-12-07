@@ -80,9 +80,11 @@ jobs:
       - name: Sync to HuggingFace (mojoz/samoffice_r, latest-only)
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          FNAME: ${{ steps.rel.outputs.fname }}
         run: |
           set -euo pipefail
           if [ -z "${HF_TOKEN:-}" ]; then echo "::warning::HF_TOKEN not set, skip HF"; exit 0; fi
+          if [ -z "${FNAME:-}" ]; then echo "::notice::no installer asset, skip HF"; exit 0; fi
           pip install -q "huggingface_hub>=0.30"
           python3 - <<'PY'
           import os
@@ -91,37 +93,60 @@ jobs:
           repo, fname = 'mojoz/samoffice_r', os.environ['FNAME']
           try:
               api.delete_repo(repo_id=repo, repo_type='dataset')
-          except Exception as e:
-              if '404' not in str(e) and 'RepositoryNotFound' not in type(e).__name__:
-                  print('delete warn:', type(e).__name__)
+          except Exception:
+              pass
           api.create_repo(repo_id=repo, repo_type='dataset', private=False, exist_ok=True)
           api.upload_file(path_or_fileobj=fname, path_in_repo=fname, repo_id=repo,
                           repo_type='dataset', commit_message=f'mirror {fname} (latest-only)')
           api.upload_file(path_or_fileobj='manifest.txt', path_in_repo='manifest.txt', repo_id=repo,
                           repo_type='dataset', commit_message='mirror manifest (latest-only)')
+          readme = ('# SamOffice 安装包镜像（仅保留最新版本）\n\n'
+                    '- 源仓库: https://github.com/samaidev/samoffice\n'
+                    '- `manifest.txt` 记录版本/文件名/字节数/SHA-256\n')
+          api.upload_file(path_or_fileobj=readme.encode(), path_in_repo='README.md', repo_id=repo,
+                          repo_type='dataset', commit_message='mirror readme (latest-only)')
           print('HF synced:', repo)
           PY
 
       - name: Sync to ModelScope (luoyunlan168/samoffice_r, latest-only)
         env:
           MS_TOKEN: ${{ secrets.MS_TOKEN }}
+          FNAME: ${{ steps.rel.outputs.fname }}
         run: |
           set -euo pipefail
           if [ -z "${MS_TOKEN:-}" ]; then echo "::warning::MS_TOKEN not set, skip MS"; exit 0; fi
+          if [ -z "${FNAME:-}" ]; then echo "::notice::no installer asset, skip MS"; exit 0; fi
           pip install -q modelscope
           python3 - <<'PY'
-          import os
+          import os, shutil
           from modelscope.hub.api import HubApi
           api = HubApi()
           api.login(os.environ['MS_TOKEN'])
-          repo, fname = 'luoyunlan168/samoffice_r', os.environ['FNAME']
+          repo, dist, fname = 'luoyunlan168/samoffice_r', 'ms_dist', os.environ['FNAME']
+          shutil.rmtree(dist, ignore_errors=True); os.makedirs(dist)
+          shutil.copy(fname, dist)
+          shutil.copy('manifest.txt', dist)
           try:
-              api.create_repo(repo_id=repo, repo_type='dataset', exist_ok=True)
+              api.create_repo(repo_id=repo, repo_type='dataset', license='apache-2.0',
+                              chinese_name='SamOffice 安装包镜像', exist_ok=True)
           except Exception:
               pass
-          api.upload_file(path_or_fileobj=fname, path_in_repo=fname, repo_id=repo,
-                          repo_type='dataset', commit_message='mirror latest-only')
-          api.upload_file(path_or_fileobj='manifest.txt', path_in_repo='manifest.txt', repo_id=repo,
-                          repo_type='dataset', commit_message='mirror manifest')
+          api.upload_folder(repo_id=repo, repo_type='dataset', folder_path=dist,
+                            commit_message='mirror latest-only (CI)')
+          try:
+              files = []
+              for fi in api.get_dataset_files(repo_id=repo, revision='master'):
+                  q = fi.get('Path') or fi.get('Name') or fi.get('path')
+                  if q:
+                      files.append(q)
+              old = [f for f in files if f.endswith('.exe') and f != fname]
+              if old:
+                  api.delete_files(repo_id=repo, repo_type='dataset', file_paths=old,
+                                   commit_message='latest-only cleanup (CI)')
+                  print('已清理旧版:', old)
+              else:
+                  print('无旧版可清理')
+          except Exception as e:
+              print('::warning::旧版清理跳过:', e)
           print('MS synced:', repo)
           PY
