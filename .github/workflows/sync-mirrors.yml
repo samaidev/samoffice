@@ -52,6 +52,7 @@ jobs:
           curl -fsSL --retry 3 -o "$FNAME" "$URL"
           echo "ver=$VER"     >> "$GITHUB_OUTPUT"
           echo "fname=$FNAME" >> "$GITHUB_OUTPUT"
+          export FNAME VER
           python3 - <<'PY'
           import hashlib, os
           fname, ver = os.environ['FNAME'], os.environ['VER']
