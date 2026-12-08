@@ -1,4 +1,4 @@
-﻿; SamOffice 安装包脚本（Inno Setup 6.3+ / 7.x）
+; SamOffice 安装包脚本（Inno Setup 6.3+ / 7.x）
 ; 版本号可由 CI 注入：iscc /DMyAppVersion=0.5.0 packaging/windows/SamOffice.iss
 ; 未注入时使用默认值。路径全部相对仓库根，本地/CI 通用。
 ; 安装界面支持英文/简体中文；默认安装到用户目录，装完创建桌面快捷方式
@@ -19,6 +19,8 @@
 
 [Setup]
 AppId={{8E7B6C3A-5D2E-4A9F-9B34-2C9F6A1D5E77}}
+AppPublisher=samai.cc
+AppPublisherURL=https://samai.cc
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
