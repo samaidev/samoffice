@@ -9,13 +9,13 @@
   "frontend:dir": "frontend",
   "wailsjsdir": "frontend/src/wailsjs",
   "author": {
-    "name": "SamOffice Team",
-    "email": "dev@samoffice.io"
+    "name": "samai.cc",
+    "email": "dev@samai.cc"
   },
   "info": {
     "productName": "SamOffice",
     "productVersion": "0.8.31",
-    "copyright": "Copyright © 2026 SamOffice",
+    "copyright": "Copyright © 2026 samai.cc",
     "comments": "Cross-platform office suite built with Go + Web"
   }
 }
