@@ -7,9 +7,9 @@
 #   SAMOFFICE_PREFIX  安装前缀（默认 $HOME/.local）
 #   SAMOFFICE_REPO    仓库（默认 samaidev/samoffice）
 #
-# 运行依赖（webview 桌面版）: libgtk-3-0、libwebkit2gtk-4.0-37
-#   Debian/Ubuntu: sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.0-37
-#   Fedora:        sudo dnf install -y gtk3 webkit2gtk4.0
+# 运行依赖（webview 桌面版）: libgtk-3-0、libwebkit2gtk-4.1-0
+#   Debian/Ubuntu: sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.1-0
+#   Fedora:        sudo dnf install -y gtk3 webkit2gtk4.1
 #   Arch:          sudo pacman -S --needed gtk3 webkit2gtk-4.1
 set -euo pipefail
 
@@ -59,8 +59,8 @@ if ldconfig -p 2>/dev/null | grep -q libwebkit2gtk; then
   :
 else
   echo "WARN: 未检测到 libwebkit2gtk，SamOffice 启动会失败。请先安装："
-  echo "      Debian/Ubuntu: sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.0-37"
-  echo "      Fedora:        sudo dnf install -y gtk3 webkit2gtk4.0"
+  echo "      Debian/Ubuntu: sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.1-0"
+  echo "      Fedora:        sudo dnf install -y gtk3 webkit2gtk4.1"
   echo "      Arch:          sudo pacman -S --needed gtk3 webkit2gtk-4.1"
 fi
 

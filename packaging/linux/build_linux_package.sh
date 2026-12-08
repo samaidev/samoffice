@@ -6,8 +6,8 @@
 #   SKIP_FRONTEND=1  跳过前端构建（frontend/dist 已就绪时）
 #
 # 构建依赖（Debian/Ubuntu）:
-#   sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.0-dev
-# 运行依赖: libgtk-3-0、libwebkit2gtk-4.0-37
+#   sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+# 运行依赖: libgtk-3-0、libwebkit2gtk-4.1-0
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -36,7 +36,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 # Linux 的 Wails 运行时依赖 cgo（GTK3 + WebKit2GTK）
 CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
-  go build -tags desktop,production -trimpath -ldflags "-s -w" -o "$STAGE/samoffice" .
+  go build -tags desktop,production,webkit2_41 -trimpath -ldflags "-s -w" -o "$STAGE/samoffice" .
 chmod +x "$STAGE/samoffice"
 
 cp build/appicon.png "$STAGE/samoffice.png"

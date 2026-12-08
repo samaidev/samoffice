@@ -27,7 +27,14 @@ build_frontend() {
 build_wails() {
     echo "==> Building samoffice (Wails desktop)..."
     build_frontend
-    go build -tags desktop,production -ldflags="-s -w -H windowsgui" -o bin/samoffice .
+    # Linux/macOS: webkit2gtk 4.1（Ubuntu 24.04+ 只提供 4.1；链 4.0 的二进制
+    # 会报 "libwebkit2gtk-4.0.so.37: cannot open shared object file" 直接起不来）。
+    # Windows 走 packaging/windows/build_windows_package.bat（带 -H windowsgui）。
+    if [ "$(uname -s)" = "Darwin" ]; then
+        go build -tags desktop,production -ldflags="-s -w" -o bin/samoffice .
+    else
+        go build -tags desktop,production,webkit2_41 -ldflags="-s -w" -o bin/samoffice .
+    fi
     echo "    Output: bin/samoffice"
 }
 
