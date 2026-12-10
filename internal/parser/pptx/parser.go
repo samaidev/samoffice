@@ -34,6 +34,7 @@ import (
 	"strings"
 
 	"github.com/zai/samoffice/internal/core"
+	"github.com/zai/samoffice/internal/ooxmlchart"
 )
 
 type Parser struct{}
@@ -91,7 +92,7 @@ type shapeDef struct {
 	Vanchor    string    `json:"vanchor,omitempty"`    // t|ctr|b
 	Geom       string    `json:"geom,omitempty"`       // prstGeom 预设几何（rect/ellipse/roundRect/...）
 	Ph         string    `json:"ph,omitempty"`         // 占位符类型（title/ctrTitle/subTitle/body/...）
-	PhIdx      string    `json:"phIdx,omitempty"`       // round58：idx-only 占位符（无 type）—— 装饰层过滤用
+	PhIdx      string    `json:"phIdx,omitempty"`      // round58：idx-only 占位符（无 type）—— 装饰层过滤用
 	LineColor  string    `json:"lineColor,omitempty"`  // 边框色（a:ln solidFill）
 	LineWpt    int       `json:"lineWpt,omitempty"`    // 边框宽（磅）
 	Gradient   string    `json:"gradient,omitempty"`   // 渐变 "RRGGBB,RRGGBB"（无 #，取前两个停止色）
@@ -128,7 +129,7 @@ type slideContent struct {
 	Shapes     []shapeDef
 	// round58：背景纹理图（bgRef → 主题 bgFillStyleLst blipFill + duotone）。
 	// Bg 仍是 duotone 平均色（底色），Img 叠加平铺纹理。
-	BgImg   bgImageInfo
+	BgImg    bgImageInfo
 	HasBgImg bool
 }
 
@@ -653,7 +654,7 @@ func parseBgColor(files map[string]*zip.File, path string, theme themeScheme, cl
 						idx = v
 					}
 					// 读 bgRef 的第一个子颜色元素（schemeClr/srgbClr）作为 phClr
-				phClr := readFirstChildColor(dec, theme, clrMap)
+					phClr := readFirstChildColor(dec, theme, clrMap)
 					if c := resolveBgRef(files, theme, idx, phClr); c != "" {
 						return c
 					}
@@ -722,13 +723,13 @@ func readFirstChildColor(dec *xml.Decoder, theme themeScheme, clrMap map[string]
 
 // resolveBgRef 解析主题背景填充引用（round28）。
 // idx 1001/1002/1003 → theme fmtScheme/bgFillStyleLst 第 1/2/3 项。
-//  - solidFill(phClr) → 直接返回基色
-//  - blipFill + duotone(shade/tint 的 phClr 变体) → 双色调染色：
-//    图片灰度亮度 t∈[0,1] 映射到 [暗色, 亮色]。取主题图平均亮度做纯色
-//    近似（LibreOffice 对 1024x768 灰纹理实测 #8A8B83，公式吻合 ±1）；
-//    图片缺失时取中亮度 0.5。
-//  - gradFill → 首停色（与既有渐变策略一致）
-//  - 其它/失败 → 返回 phClr 基色（总比空好）
+//   - solidFill(phClr) → 直接返回基色
+//   - blipFill + duotone(shade/tint 的 phClr 变体) → 双色调染色：
+//     图片灰度亮度 t∈[0,1] 映射到 [暗色, 亮色]。取主题图平均亮度做纯色
+//     近似（LibreOffice 对 1024x768 灰纹理实测 #8A8B83，公式吻合 ±1）；
+//     图片缺失时取中亮度 0.5。
+//   - gradFill → 首停色（与既有渐变策略一致）
+//   - 其它/失败 → 返回 phClr 基色（总比空好）
 func resolveBgRef(files map[string]*zip.File, theme themeScheme, idx int, phClr string) string {
 	if phClr == "" {
 		return ""
@@ -766,7 +767,7 @@ func resolveBgRef(files map[string]*zip.File, theme themeScheme, idx int, phClr 
 // 是 phClr 占位（基色 + 变换），其余为实色 hex。
 func resolvePhVariant(ph, base string) string {
 	switch {
-	case ph == "" :
+	case ph == "":
 		return ""
 	case ph == "PH":
 		return base
@@ -1104,7 +1105,7 @@ func bgImageAt(files map[string]*zip.File, idx int, phClr string) bgImageInfo {
 
 // duotoneImage 把主题背景纹理按 bgFillStyleLst 第 idx 项的 duotone 变换
 // 做像素级映射：像素亮度 t → lerp(dark, light)。phClr 是 bgRef 的基色
-//（schemeClr bg2 解析后）。非 duotone / 解码失败返回原图 false。
+// （schemeClr bg2 解析后）。非 duotone / 解码失败返回原图 false。
 func duotoneImage(r io.Reader, files map[string]*zip.File, idx int, phClr string) (string, bool) {
 	kind, darkSpec, lightSpec := themeBgFillAt(files, idx)
 	if kind != "duotone" || phClr == "" {
@@ -1147,7 +1148,7 @@ func duotoneImage(r io.Reader, files map[string]*zip.File, idx int, phClr string
 }
 
 // parsePhLstStyles round58：解析版式/母版中占位符形状的 lstStyle lvl1pPr defRPr
-//（颜色/字号/加粗）。这是占位符文本继承的第 2 层：slide rPr → 形状自身 lstStyle
+// （颜色/字号/加粗）。这是占位符文本继承的第 2 层：slide rPr → 形状自身 lstStyle
 // → 版式占位符 lstStyle → 母版 txStyles → 主题。此前缺版式层：layout3 的标题
 // lstStyle 写了 F9F9F9（白），我们落到母版 tx1→lt1（浅绿），VLM 对比标题色差。
 // phLstStyle 版式占位符 lstStyle 的 lvl1 默认（样式 + 对齐 + 无符号标记）
@@ -1307,7 +1308,7 @@ func parseBgInfo(files map[string]*zip.File, path string, theme themeScheme, clr
 
 // themeImageLuma 估算主题背景图的平均亮度（0..1）。
 // duotone 把图片灰度映射到 [暗色, 亮色] —— 取图平均亮度做纯色近似
-//（LibreOffice 对本 deck 实测 #8A8B83，公式吻合 ±1）。
+// （LibreOffice 对本 deck 实测 #8A8B83，公式吻合 ±1）。
 // theme rels 可引用多张图（bgFillStyleLst 的 1002/1003 各一），
 // bgRef 不带 embed 信息 —— 取全部 theme 图的平均亮度（灰度纹理间
 // 差异小，误差可忽略）。解码一次 1024x768 成本可接受（仅 bgRef
@@ -2085,8 +2086,8 @@ func (p *Parser) Parse(r io.Reader) (*core.Document, []core.Warning, error) {
 				"bgImg":      slide.BgImg.Img,
 				"bgImgTileW": slide.BgImg.TileW,
 				"bgImgTileH": slide.BgImg.TileH,
-				"pageW":        pageWEMU,
-				"pageH":        pageHEMU,
+				"pageW":      pageWEMU,
+				"pageH":      pageHEMU,
 				// round66：讲义母版（随首页携带 —— SlideEditor 讲义母版视图恢复）
 				"handoutMaster": handoutInfo,
 				// round73：占位符（标题/正文）富文本 paras —— 前端选定文字格式
@@ -2134,8 +2135,8 @@ func parseHandoutMaster(rc io.Reader) map[string]any {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	out := map[string]any{}
 	pageOn := false
-	curPh := ""      // 当前占位符类型（dt/hdr/ftr/sldNum）
-	textDone := false // 当前占位符的文本已取
+	curPh := ""            // 当前占位符类型（dt/hdr/ftr/sldNum）
+	textDone := false      // 当前占位符的文本已取
 	var rPrAttr []xml.Attr // 当前 rPr 的属性（含子元素 srgbClr 的 val 以 Attr 模拟）
 	curSrgb := ""
 	for {
@@ -2518,25 +2519,25 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 		if autofitScale > 0 || autofitLnRed > 0 {
 			if autofitScale > 0 {
 				if cur.SizePt > 0 {
-				cur.SizePt = int(float64(cur.SizePt)*autofitScale + 0.5)
+					cur.SizePt = int(float64(cur.SizePt)*autofitScale + 0.5)
 				}
 				for pi := range paras {
-				for ri := range paras[pi].Runs {
-					if paras[pi].Runs[ri].SizePt > 0 {
-						paras[pi].Runs[ri].SizePt = int(float64(paras[pi].Runs[ri].SizePt)*autofitScale + 0.5)
+					for ri := range paras[pi].Runs {
+						if paras[pi].Runs[ri].SizePt > 0 {
+							paras[pi].Runs[ri].SizePt = int(float64(paras[pi].Runs[ri].SizePt)*autofitScale + 0.5)
+						}
 					}
-				}
 				}
 			}
 			if autofitLnRed > 0 {
 				base := cur.LineHeight
 				if base == 0 {
-				base = 1
+					base = 1
 				}
 				cur.LineHeight = base * (1 - autofitLnRed)
 			}
-			}
-			finalizePara()
+		}
+		finalizePara()
 		cur.Paras = paras
 		var sb strings.Builder
 		for pi, pa := range paras {
@@ -2644,6 +2645,13 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 						if a.Name.Local == "dm" {
 							dgmFrame.dmRID = a.Value
 						}
+					}
+				}
+			case "chart":
+				// c:chart r:id → 原生图表（渲染为 SVG 图片）
+				if dgmFrame != nil {
+					if v := attrVal(t, "id"); v != "" {
+						dgmFrame.chartRID = v
 					}
 				}
 			case "grpSp":
@@ -3162,6 +3170,25 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 					bodyVanchor = ""
 				}
 			case "graphicFrame":
+				// 原生图表：优先渲染为 SVG 图片（否则整块丢失）
+				if dgmFrame != nil && dgmFrame.chartRID != "" && dgmFrame.cx > 0 {
+					if target, ok := rels[dgmFrame.chartRID]; ok {
+						p := resolvePkgPath(name, target)
+						if f, ok := files[p]; ok {
+							if rc, err := f.Open(); err == nil {
+								raw, _ := io.ReadAll(rc)
+								rc.Close()
+								if svg, ok := ooxmlchart.Render(raw); ok {
+									shapes = append(shapes, shapeDef{
+										Kind: "pic",
+										Img:  "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg)),
+										X:    dgmFrame.x, Y: dgmFrame.y, Cx: dgmFrame.cx, Cy: dgmFrame.cy,
+									})
+								}
+							}
+						}
+					}
+				}
 				// round32 SmartArt：帧关闭 → 解析 diagrams（优先微软预渲染
 				// drawing*.xml 的最终几何），转为 slide 系形状追加。
 				// slide5/6/7/15 的时间轴/流程图此前整块丢失（round29 已知差距）。

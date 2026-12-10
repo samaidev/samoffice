@@ -31,6 +31,35 @@ import (
 type dgmFrameState struct {
 	x, y, cx, cy int64  // 帧几何（slide 系 EMU）
 	dmRID        string // dgm:relIds 的 r:dm（diagramData rId）
+	chartRID     string // c:chart 的 r:id（原生图表）
+}
+
+// resolvePkgPath 把 slide rels 的相对 target 解析为 zip 全路径（消解 ../）。
+func resolvePkgPath(slideName, target string) string {
+	if target == "" {
+		return ""
+	}
+	if strings.HasPrefix(target, "/") {
+		return strings.TrimPrefix(target, "/")
+	}
+	dir := "ppt/slides"
+	if i := strings.LastIndex(slideName, "/"); i >= 0 {
+		dir = slideName[:i]
+	}
+	parts := append(strings.Split(dir, "/"), strings.Split(target, "/")...)
+	var out []string
+	for _, p := range parts {
+		switch p {
+		case ".", "":
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+		default:
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "/")
 }
 
 // parseSmartArt 解析 graphicFrame 里的 SmartArt：
@@ -389,23 +418,23 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 	offY := frameY + int64(float64(frameCy)-float64(bh)*scale)/2
 	for _, r := range raws {
 		sd := shapeDef{
-			Kind:  "rect",
-			X:     offX + int64(float64(r.x-minX)*scale),
-			Y:     offY + int64(float64(r.y-minY)*scale),
-			Cx:    int64(float64(r.cx) * scale),
-			Cy:    int64(float64(r.cy) * scale),
-			Fill:  r.fill,
-			Geom:  r.geom,
+			Kind:      "rect",
+			X:         offX + int64(float64(r.x-minX)*scale),
+			Y:         offY + int64(float64(r.y-minY)*scale),
+			Cx:        int64(float64(r.cx) * scale),
+			Cy:        int64(float64(r.cy) * scale),
+			Fill:      r.fill,
+			Geom:      r.geom,
 			LineColor: r.lnColor,
-			LineWpt: r.lnWpt,
-			Text:  r.text,
-			Paras: r.paras,
-			Color: r.color,
-			SizePt: r.sizePt,
-			Bold:  r.bold,
-			Font:  r.font,
-			Align: r.align,
-			Vanchor: "ctr", // SmartArt 节点文本默认垂直居中
+			LineWpt:   r.lnWpt,
+			Text:      r.text,
+			Paras:     r.paras,
+			Color:     r.color,
+			SizePt:    r.sizePt,
+			Bold:      r.bold,
+			Font:      r.font,
+			Align:     r.align,
+			Vanchor:   "ctr", // SmartArt 节点文本默认垂直居中
 		}
 		if sd.Cx < 1 {
 			sd.Cx = 1
@@ -523,15 +552,15 @@ func diagramTextsToShapes(texts []string, frameX, frameY, frameCx, frameCy int64
 	var out []shapeDef
 	for i, txt := range texts {
 		out = append(out, shapeDef{
-			Kind:   "rect",
-			X:      frameX,
-			Y:      frameY + int64(i)*rowH,
-			Cx:     frameCx,
-			Cy:     rowH,
-			Fill:   "#A5B592",
-			Text:   txt,
-			Color:  "#FFFFFF",
-			Align:  "c",
+			Kind:    "rect",
+			X:       frameX,
+			Y:       frameY + int64(i)*rowH,
+			Cx:      frameCx,
+			Cy:      rowH,
+			Fill:    "#A5B592",
+			Text:    txt,
+			Color:   "#FFFFFF",
+			Align:   "c",
 			Vanchor: "ctr",
 		})
 	}
