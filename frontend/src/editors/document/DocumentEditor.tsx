@@ -60,6 +60,9 @@ interface Props {
   /** 分享标识（一般用文件路径；未保存文档用窗口 id） */
   shareId?: string
   shareTitle?: string
+  shareHtmlToLoad?: string
+  shareSaveUrl?: string
+  shareReadOnly?: boolean
 }
 
 type RibbonTab = 'home' | 'insert' | 'layout' | 'review' | 'view'
@@ -990,7 +993,7 @@ function extractFootnotes(doc: any): FootnoteData[] {
   return out
 }
 
-export function DocumentEditor({ document, spellErrors = [], onChange, onManualSpellCheck, spellChecking, zoom: zoomProp, onZoomChange, backend, onToast, initialUnlockHash, onUnlockChange, onSave, remoteShareEnabled, shareId, shareTitle }: Props) {
+export function DocumentEditor({ document, spellErrors = [], onChange, onManualSpellCheck, spellChecking, zoom: zoomProp, onZoomChange, backend, onToast, initialUnlockHash, onUnlockChange, onSave, remoteShareEnabled, shareId, shareTitle, shareHtmlToLoad, shareSaveUrl, shareReadOnly }: Props) {
   const { t, tf, lang } = useI18n()
 
   // 系统字体库 — 通过 queryLocalFonts() 补充系统已安装字体。
@@ -1046,6 +1049,24 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const pageRef = useRef<HTMLDivElement>(null)
   const sheetsLayerRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
+  const [shareSaving, setShareSaving] = useState(false)
+  const shareSavingRef = useRef(false)
+  const doShareSave = async () => {
+    if (!shareSaveUrl || shareSavingRef.current) return
+    shareSavingRef.current = true
+    setShareSaving(true)
+    const html = viewRef.current?.dom?.innerHTML || ''
+    try {
+      const r = await fetch(shareSaveUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ html }) })
+      if (!r.ok) throw new Error('HTTP ' + r.status)
+      onToast?.('已保存')
+    } catch (e: any) {
+      onToast?.('保存失败：' + String(e?.message || e))
+    } finally {
+      shareSavingRef.current = false
+      setShareSaving(false)
+    }
+  }
   // 标记当前是否处于 PM DOMObserver.flush 调用栈内（用于识别 Chromium 回卷选区后的伪同步事务）
   const inDomObserverFlushRef = useRef(false)
   // 当前选区是否包含可选中文本（用于右键菜单复制/剪切的可用态）
@@ -1846,8 +1867,29 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   }
 
   // 分享弹窗打开期间双向同步：先拉远程修改，本地有变化则推送新快照
+  // 重启后也自动恢复分享状态并持续轮询（保证桌面及时反映手机端修改）
   useEffect(() => {
-    if (!shareOpen) return
+    const api = (window as any).go?.main?.App
+    if (!api?.ShareStatus) return
+    let cancelled = false
+    const detect = async () => {
+      try {
+        const res = await api.ShareStatus(shareIdRef.current)
+        if (cancelled) return
+        if (res && res.readURL) {
+          setShareInfo(res as ShareInfo)
+          // 重启/重新打开后强制拉取一次远端最新内容（避免桌面停留在旧版）
+          shareVersionRef.current = 0
+          lastPushedRef.current = ''
+        }
+      } catch { /* 未分享或服务不可用 */ }
+    }
+    void detect()
+    return () => { cancelled = true }
+  }, [shareId])
+
+  useEffect(() => {
+    if (!shareInfo) return
     const api = (window as any).go?.main?.App
     if (!api?.ShareUpdates) return
     let cancelled = false
@@ -1876,7 +1918,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     }
     const id = setInterval(tick, 3000)
     return () => { cancelled = true; clearInterval(id) }
-  }, [shareOpen])
+  }, [shareInfo])
   // View 标签页: 标尺 / 网格线 / 导航窗口 / 拆分窗口 / 护眼模式（均持久化到 localStorage）
   // 标尺默认开启；只有用户手动关闭过（localStorage 存了 '0'）才保持关闭
   const [showRuler, setShowRuler] = useState<boolean>(() => {
@@ -2070,7 +2112,13 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
           const paper = PAPER_SIZES[st.paperSize] || PAPER_SIZES.A4
           const paperWmm = st.orientation === 'landscape' ? paper.h : paper.w
           const contentW = Math.max(50, paperWmm - st.margins.left - st.margins.right)
-          const zoomW = Math.min(1, (contentW * 1.5) / pageWidthPx)
+          // round64 修复（逐页对比 Word：Word 166 页，多页预览只有 110 页）：
+          // 克隆内容框原为【整张纸宽】pageWidthPx（padding 0），但编辑器正文列
+          // 只有 pageWidthPx - 左右边距（A4: 794-240=554px）。按整纸宽排版，
+          // 每行多塞约 1.4 倍字，页数就少 1/3。改为按【正文列宽】排版，再等比
+          // 缩放到预览正文宽（contentW*1.5）。
+          const textW = Math.max(50, pageWidthPx - (st.margins.left + st.margins.right) * 96 / 25.4)
+          const zoomW = Math.min(1, (contentW * 1.5) / textW)
           // round63 修复（用户报告：打印预览显示 3 页、实际只有一页）：
           // 旧结构 transform:scale 只缩视觉，布局尺寸仍是原 pageWidthPx 宽
           // （高度同比例未缩）—— PageFlow 测量层量 scrollHeight 得到【未缩放】
@@ -2087,7 +2135,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
                * 居中）靠它生效（round28）。 */}
               <div
                 className={'ProseMirror pm-nocaret ' + (clone.className || '')}
-                style={{ zoom: `${zoomW}`, width: pageWidthPx + 'px', margin: 0, padding: 0 }}
+                style={{ zoom: `${zoomW}`, width: textW + 'px', margin: 0, padding: 0 }}
                 dangerouslySetInnerHTML={{ __html: clone.innerHTML }}
               />
             </div>
@@ -2874,6 +2922,13 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     viewRef.current = view; ;(window as any).__pmView = view
     // 测试钩子：模拟分享页回写（与弹窗内轮询同一条路径），用于校验 HTML 往返保真度
     ;(window as any).__applyShareHTML = (html: string) => applyRemoteShareHTML(html)
+    // 分享模式：从远端快照 HTML 加载到完整编辑器
+    if (shareHtmlToLoad && shareHtmlToLoad.trim()) {
+      try { applyRemoteShareHTML(shareHtmlToLoad) } catch { /* ignore */ }
+    }
+    if (shareReadOnly) {
+      try { view.setProps({ editable: () => false }) } catch { /* ignore */ }
+    }
     // 拼写面板点击定位（App 层调用）：在文档中找 word 首次出现 → 选中 + 滚动 + 闪烁。
     // 返回 false 表示未找到（App 层提示）。挂在 window 上与 __pmView 同生命周期。
     // 注意：绝不能闭包捕获 view —— React StrictMode 双挂载时 cleanup 顺序不定，
@@ -4490,6 +4545,20 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
     return () => window.removeEventListener('keydown', onKey)
   }, [zoom])
 
+  // 分享模式：Ctrl/Cmd+S 保存到远端
+  useEffect(() => {
+    if (!shareSaveUrl) return
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return
+      const k = (e.key || '').toLowerCase()
+      if (k !== 's') return
+      e.preventDefault()
+      void doShareSave()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [shareSaveUrl, doShareSave])
+
   // Ctrl+Z / Ctrl+Y / Ctrl+B / Ctrl+I / Ctrl+U 窗口级兜底（对齐 MS Word：
   // 焦点不在正文时（如刚点过 Ribbon 按钮、页眉提示框关闭后）也能撤销/重做/加粗）。
   // 焦点在 ProseMirror 内时由编辑器 keymap 处理（此处 hasFocus 直接放行，避免重复执行）；
@@ -4555,21 +4624,29 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
       )}
 
       {/* Ribbon Tab 栏 — 可横向滚动，右侧操作按钮固定 */}
-      <div className="flex items-center px-2 flex-shrink-0 border-b" style={{ background: 'var(--color-surface)', borderColor: 'var(--color-border)', position: 'relative', zIndex: 45, '--wails-draggable': 'drag' as any } as any}>
+      <div className="flex items-center px-1 sm:px-2 flex-shrink-0 border-b" style={{ background: 'var(--color-surface)', borderColor: 'var(--color-border)', position: 'relative', zIndex: 45, '--wails-draggable': 'drag' as any } as any}>
         <div className="ribbon-tab-scroll">
           {ribbonTabs.map(tab => (
             <button key={tab.id} onClick={() => { closeAllPanels(); setRibbonTab(tab.id) }} data-testid={`ribbon-tab-${tab.id}`} className="ribbon-tab-btn px-2 sm:px-4 py-2 text-sm font-medium transition-colors"
-              style={{ color: ribbonTab === tab.id ? 'var(--color-primary)' : 'var(--color-text-secondary)', borderBottom: ribbonTab === tab.id ? '2px solid var(--color-primary)' : '2px solid transparent', background: ribbonTab === tab.id ? 'var(--color-primary-50)' : 'transparent' }}>{tab.label}</button>
+              style={{ color: ribbonTab === tab.id ? 'var(--color-primary)' : 'var(--color-text-secondary)', borderBottom: ribbonTab === tab.id ? '2px solid var(--color-primary)' : '2px solid transparent', background: ribbonTab === tab.id ? 'var(--color-primary-50)' : 'transparent', whiteSpace: 'nowrap' }}>{tab.label}</button>
           ))}
         </div>
-        {/* 快速访问栏：保存（对齐 MS Office 标题栏上的保存按钮） */}
-        <button onClick={() => onSave?.()} data-testid="doc-save-btn" className="toolbar-btn flex-shrink-0" title={t('app.save') + ' (Ctrl+S)'} type="button">💾</button>
-        <button onClick={() => setSearchOpen(!searchOpen)} data-testid="doc-search-toggle" className="toolbar-btn flex-shrink-0" title={t('doc.find') + ' (Ctrl+F)'} type="button">🔍</button>
-        <button onClick={() => setTrackChanges(!trackChanges)} className={`toolbar-btn flex-shrink-0 ${trackChanges ? 'active' : ''}`} title={t('doc.trackChanges')} type="button">✏️</button>
-        {/* Ribbon 整体折叠/展开（对齐 MS Office） */}
-        <button onClick={() => setRibbonCollapsedPersist(!ribbonCollapsed)} data-testid="ribbon-collapse" type="button"
-          className="toolbar-btn flex-shrink-0"
-          title={ribbonCollapsed ? (t('ribbon.expand') || '展开功能区') : (t('ribbon.collapse') || '折叠功能区')}>{ribbonCollapsed ? '⌄' : '⌃'}</button>
+        <div className="flex items-center gap-0 sm:gap-0.5 flex-shrink-0 ml-1">
+          {/* 快速访问栏：保存（对齐 MS Office 标题栏上的保存按钮） */}
+          {!shareReadOnly && (
+            <button onClick={() => {
+                if (shareSaveUrl) { void doShareSave(); return }
+                onSave?.()
+              }} data-testid="doc-save-btn" className="toolbar-btn flex-shrink-0" title={shareSaving ? '保存中…' : (t('app.save') + ' (Ctrl+S)')} type="button" disabled={shareSaving} style={shareSaving ? { opacity: 0.6, cursor: 'wait', minWidth: 32, padding: '4px 6px' } : { minWidth: 32, padding: '4px 6px' }}>{shareSaving ? '⏳' : '💾'}</button>
+          )}
+          <button onClick={() => setSearchOpen(!searchOpen)} data-testid="doc-search-toggle" className="toolbar-btn flex-shrink-0" title={t('doc.find') + ' (Ctrl+F)'} type="button" style={{ minWidth: 32, padding: '4px 6px' }}>🔍</button>
+          <button onClick={() => setTrackChanges(!trackChanges)} className={`toolbar-btn flex-shrink-0 ${trackChanges ? 'active' : ''}`} title={t('doc.trackChanges')} type="button" style={{ minWidth: 32, padding: '4px 6px' }}>✏️</button>
+          {/* Ribbon 整体折叠/展开（对齐 MS Office） */}
+          <button onClick={() => setRibbonCollapsedPersist(!ribbonCollapsed)} data-testid="ribbon-collapse" type="button"
+            className="toolbar-btn flex-shrink-0"
+            style={{ minWidth: 32, padding: '4px 6px' }}
+            title={ribbonCollapsed ? (t('ribbon.expand') || '展开功能区') : (t('ribbon.collapse') || '折叠功能区')}>{ribbonCollapsed ? '⌄' : '⌃'}</button>
+        </div>
       </div>
 
       {/* 点击外部关闭弹出面板的透明遮罩 — absolute 限制在编辑器根容器内，

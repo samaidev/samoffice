@@ -225,6 +225,7 @@ type TableCell struct {
         Formula  string   `json:"formula,omitempty"` // 单元格公式（xls/xlsx 解析填充）
         // Borders 为单元格边框四边开关（前端 table_cell.borders 同款编码：
         // 上/右/下/左，'1'=有线 '0'=无线；空=四边默认线）。docx 导出为 w:tcBorders。
+        // docx 导入一律给 4 字符编码（无任何边框信息时 "0000"，与 Word 一致）。
         Borders     string  `json:"borders,omitempty"`
         BorderColor string  `json:"borderColor,omitempty"` // 边框线色（hex，无 #），空=默认 CBD5E1
         BorderW     float64 `json:"borderW,omitempty"`     // 边框线宽（pt），0=默认 1px
