@@ -22,6 +22,26 @@ type Options = {
 export function useDocShare({ shareId, shareTitle, getHTML, applyHTML, onToast, t }: Options) {
   const [shareOpen, setShareOpen] = useState(false)
   const [shareInfo, setShareInfo] = useState<ShareInfo | null>(null)
+
+  // 重启后自动恢复分享状态并开始轮询
+  useEffect(() => {
+    const api = (window as any).go?.main?.App
+    if (!api?.ShareStatus) return
+    let cancelled = false
+    const detect = async () => {
+      try {
+        const res = await api.ShareStatus(shareId)
+        if (cancelled) return
+        if (res && res.readURL) {
+          setShareInfo(res as ShareInfo)
+          versionRef.current = 0
+          pushedRef.current = ''
+        }
+      } catch { /* 未分享 */ }
+    }
+    void detect()
+    return () => { cancelled = true }
+  }, [shareId])
   const [shareError, setShareError] = useState('')
   const [shareBusy, setShareBusy] = useState(false)
   const versionRef = useRef(0)
@@ -71,8 +91,9 @@ export function useDocShare({ shareId, shareTitle, getHTML, applyHTML, onToast, 
     }
   }
 
+  // 即使关闭分享弹窗，只要文档已分享，就继续轮询远端编辑（保证桌面及时反映手机端修改）
   useEffect(() => {
-    if (!shareOpen) return
+    if (!shareInfo) return
     const api = (window as any).go?.main?.App
     if (!api?.ShareUpdates) return
     let cancelled = false
@@ -100,7 +121,7 @@ export function useDocShare({ shareId, shareTitle, getHTML, applyHTML, onToast, 
     }
     const id = setInterval(tick, 3000)
     return () => { cancelled = true; clearInterval(id) }
-  }, [shareOpen, shareId])
+      }, [shareInfo, shareId])
 
   return {
     shareOpen,

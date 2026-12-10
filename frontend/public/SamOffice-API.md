@@ -3,7 +3,8 @@
 > SamOffice 是 Go + Web 技术栈的跨平台办公套件，支持 **Word(.docx/.doc)、Excel(.xlsx/.xls/.csv)、PowerPoint(.pptx/.ppt)、PDF、Markdown、HTML** 等格式。
 > 本文档包含 SamOffice 的**全部 API 接口**。把本文档提供给智能体（AI Agent），智能体即可直接**创建、编辑、保存、打开** SamOffice 支持的各种文档格式。
 >
-> 文档版本：v0.6.8 ｜ 接口无鉴权，仅供本机/内网调用。
+> 文档版本：v0.8.31 ｜ 本机直连无需鉴权；经 aitun 公网隧道访问时必须带 `?token=<token>`（见[第 1 节](#1-api-地址发现)）。
+> 线上可直接拉取这份文档：`GET {BASE}/api/SamOffice-API.md?token=<token>`。
 
 ## 目录
 
@@ -34,6 +35,23 @@ SamOffice 桌面版**启动时会自动在本机开启一个 HTTP API 服务**�
 - 下文用 `BASE` 代指该地址，例如 `BASE = http://127.0.0.1:53721`
 
 所有接口均支持 **CORS**，浏览器页面也可以直接调用。
+
+### 公网访问与鉴权
+
+桌面版右上角「网络访问」开启后，本机 API 会经 aitun 隧道暴露到公网，形如
+`BASE = https://aitun.cc/ABC123`。此时**每个请求都必须带 token**，三种传法任选：
+
+```bash
+curl "$BASE/api/health?token=$TOKEN"                          # 查询参数
+curl -H "X-Samoffice-Token: $TOKEN" "$BASE/api/health"        # 自定义头
+curl -H "Authorization: Bearer $TOKEN" "$BASE/api/health"    # Bearer
+```
+
+- token 在「网络访问」弹窗里，或 `{BASE}/?token=…` 根页面直接可见；重新生成后旧地址立即失效。
+- 文档分享页 `/s/{id}/{r|w}/{token}` 用路径里各自的 token，不需要 `?token=`。
+- 缺少 token 返回 401 JSON：`{"error":"unauthorized","message":"公网访问需要在地址后附带 ?token=<鉴权 token>…"}`。
+- 隧道随桌面版进程启停，应用关闭后公网地址立即下线（502 Tunnel offline）。
+- 拿不准怎么调时，直接打开 `{BASE}/?token=$TOKEN`：根页面列出全部端点与可复制的 curl 示例。
 
 > 若使用独立服务模式（见[第 11 节](#11-独立服务模式-samoffice-server)），`BASE` 即启动参数指定的地址（默认 `http://127.0.0.1:8080`）。
 

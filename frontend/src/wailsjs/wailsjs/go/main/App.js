@@ -70,6 +70,10 @@ export function ShareRegenerate(arg1) {
   return window['go']['main']['App']['ShareRegenerate'](arg1);
 }
 
+export function ShareStatus(arg1) {
+  return window['go']['main']['App']['ShareStatus'](arg1);
+}
+
 export function ShareUpdates(arg1, arg2) {
   return window['go']['main']['App']['ShareUpdates'](arg1, arg2);
 }

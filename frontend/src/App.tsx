@@ -688,6 +688,20 @@ ${t('sample.md.more')}
   const [netDialogOpen, setNetDialogOpen] = useState(false)
   // 公网共享模式（aitun 隧道）是否运行中 —— 运行中才在文档右上角露出分享按钮
   const [remoteShareOn, setRemoteShareOn] = useState(false)
+  // 分享打开完整编辑器：URL 含 ?share=<token>&mode=r|w
+  const shareToken = useMemo(() => new URLSearchParams(window.location.search).get('share'), [])
+  const shareMode = useMemo(() => new URLSearchParams(window.location.search).get('mode') || 'w', [])
+  const [shareHtml, setShareHtml] = useState<string | null>(null)
+  const [shareTitle, setShareTitle] = useState('')
+  const [shareReady, setShareReady] = useState(!shareToken)
+  useEffect(() => {
+    if (!shareToken) return
+    const seg = shareMode === 'r' ? 'r' : 'w'
+    fetch(`/s/${seg}/${shareToken}/data`)
+      .then(r => r.json())
+      .then(d => { setShareHtml(String(d?.html || '')); setShareTitle(String(d?.title || '')); setShareReady(true) })
+      .catch(() => setShareReady(true))
+  }, [shareToken, shareMode])
   useEffect(() => {
     let cancelled = false
     const tick = async () => {
@@ -1621,15 +1635,17 @@ ${t('sample.md.more')}
       const k = (e.key || '').toLowerCase()
       if ((e.ctrlKey || e.metaKey) && k === 's') {
         e.preventDefault()
+        if (shareToken) return // 分享打开模式由编辑器自行处理保存
         handleSave('', { forceDialog: false })
       } else if ((e.ctrlKey || e.metaKey) && k === 'o') {
         e.preventDefault()
+        if (shareToken) return
         handleOpenFile()
       }
     }
     window.addEventListener('keydown', onShortcut)
     return () => window.removeEventListener('keydown', onShortcut)
-  }, [handleSave, handleOpenFile])
+  }, [handleSave, handleOpenFile, shareToken])
 
   const handleInsertImage = () => {
     setMenuOpen(false)
@@ -1741,9 +1757,47 @@ ${t('sample.md.more')}
     })
   }
 
+    if (shareToken) {
+    if (!shareReady || shareHtml === null) {
+      return (
+        <div className="flex items-center justify-center h-screen" style={{ background: 'var(--color-bg)' }}>
+          <div className="text-sm" style={{ color: 'var(--color-text-muted)' }}>加载分享文档…</div>
+        </div>
+      )
+    }
+    const shareSaveUrl = shareMode === 'r' ? undefined : `/s/w/${shareToken}/save`
+    const saveShare = async () => {
+      if (!shareSaveUrl) return
+      const html = (document.querySelector('.ProseMirror') as HTMLElement | null)?.innerHTML || ''
+      try {
+        const r = await fetch(shareSaveUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ html }) })
+        if (!r.ok) throw new Error('HTTP ' + r.status)
+        showToast(t('doc.shareRegenDone') ? '已保存' : '已保存')
+      } catch (e: any) {
+        showToast(String(e?.message || e))
+      }
+    }
+    return (
+      <div className="flex flex-col h-screen" style={{ background: 'var(--color-bg)' }}>
+        <DocumentEditor
+          document={emptyDoc}
+          spellErrors={EMPTY_SPELL_ERRORS}
+          onChange={() => {}}
+          zoom={docZoom}
+          onZoomChange={setDocZoom}
+          backend={backend ?? undefined}
+          onToast={showToast}
+          onSave={() => { void saveShare() }}
+          shareHtmlToLoad={shareHtml}
+          shareSaveUrl={shareSaveUrl}
+          shareReadOnly={shareMode === 'r'}
+        />
+      </div>
+    )
+  }
+
   return (
-    <div
-      className="flex flex-col h-screen overflow-x-hidden relative"
+    <div className="flex flex-col h-screen overflow-x-hidden relative"
       style={{ background: 'var(--color-bg)', ['--wails-drop-target' as any]: 'drop' }}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
@@ -2170,7 +2224,7 @@ ${t('sample.md.more')}
               onUnlockChange={handleUnlockChange}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
               remoteShareEnabled={remoteShareOn}
-              shareId={filePath || `untitled-${activeWindowId ?? 'default'}`}
+              shareId={filePath || 'untitled'}
               shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
             />
           )}
@@ -2182,7 +2236,7 @@ ${t('sample.md.more')}
               onSheetsChange={setSheetSnapshot}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
               remoteShareEnabled={remoteShareOn}
-              shareId={`${filePath || 'untitled'}-sheet-${activeWindowId ?? 'default'}`}
+              shareId={`${filePath || 'untitled'}-sheet`}
               shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
               onToast={showToast}
             />
@@ -2194,7 +2248,7 @@ ${t('sample.md.more')}
               onSlidesChange={handleSlideSnapshot}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
               remoteShareEnabled={remoteShareOn}
-              shareId={`${filePath || 'untitled'}-slide-${activeWindowId ?? 'default'}`}
+              shareId={`${filePath || 'untitled'}-slide`}
               shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
               onToast={showToast}
             />
@@ -2207,7 +2261,7 @@ ${t('sample.md.more')}
               onChange={setMdContent}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
               remoteShareEnabled={remoteShareOn}
-              shareId={`${filePath || 'untitled'}-md-${activeWindowId ?? 'default'}`}
+              shareId={`${filePath || 'untitled'}-md`}
               shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
               onToast={showToast}
             />
@@ -2220,7 +2274,7 @@ ${t('sample.md.more')}
               onChange={setHtmlContent}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
               remoteShareEnabled={remoteShareOn}
-              shareId={`${filePath || 'untitled'}-html-${activeWindowId ?? 'default'}`}
+              shareId={`${filePath || 'untitled'}-html`}
               shareTitle={filePath.split(/[\\/]/).pop() || t('doc.shareUntitled')}
               onToast={showToast}
             />

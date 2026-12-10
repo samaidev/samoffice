@@ -815,6 +815,15 @@ input:focus, textarea:focus, select:focus {
   border-radius: var(--radius-sm);
 }
 
+/* === 移动端：Ribbon 标签与快捷按钮更紧凑 === */
+@media (max-width: 640px) {
+  .ribbon-tab-btn {
+    padding-left: 8px !important;
+    padding-right: 8px !important;
+    font-size: 13px;
+  }
+}
+
 /* === Toast === */
 .toast {
   position: fixed;

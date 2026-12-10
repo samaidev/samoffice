@@ -39,6 +39,8 @@ export function ShareDocument(arg1:string,arg2:string,arg3:string):Promise<share
 
 export function ShareRegenerate(arg1:string):Promise<share.Info>;
 
+export function ShareStatus(arg1:string):Promise<share.Info|boolean>;
+
 export function ShareUpdates(arg1:string,arg2:number):Promise<share.Update>;
 
 export function SpellCheck(arg1:string,arg2:string):Promise<Array<dict.SpellError>>;

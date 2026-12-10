@@ -44,16 +44,16 @@ var frontendAssets embed.FS
 
 // App 是 Wails 应用上下文
 type App struct {
-	ctx         context.Context
-	registry    *parser.Registry
-	dictMgr     *dict.Manager
-	userStore   *userdict.Store
-	httpPort    int
-	logger      *zap.Logger
+	ctx       context.Context
+	registry  *parser.Registry
+	dictMgr   *dict.Manager
+	userStore *userdict.Store
+	httpPort  int
+	logger    *zap.Logger
 	// tunnel 管理 aitun.cc 公网代理（状态持久化 + 公网请求 token 校验）
 	tunnel *tunnel.Manager
 	// share 保存按文档的只读/可编辑分享快照（经隧道暴露为网页）
-	share *share.Registry
+	share       *share.Registry
 	startupArgs []string
 	// startupMu 守护 startupArgs / externalOpen / frontendReady：macOS 的 OnFileOpen
 	// 可能在前端挂载前触发，需加锁避免数据竞争。
@@ -350,7 +350,7 @@ func NewApp() *App {
 		userStore: userStore,
 		logger:    logger,
 		tunnel:    tunnel.New(dataDir),
-		share:     share.New(),
+		share:     share.New(dataDir), // 分享快照持久化到 ~/.samoffice/shares.json，重启后旧链接仍可用
 	}
 }
 
@@ -464,7 +464,7 @@ func (a *App) ShareDocument(id, title, html string) (share.Info, error) {
 		return share.Info{}, fmt.Errorf("请先在顶部网络图标里开启公网访问")
 	}
 	a.share.Upsert(id, title, html)
-	info, _ := a.share.URLs(id, st.URL)
+	info, _ := a.share.URLs(id, st.URL, st.Token)
 	return info, nil
 }
 
@@ -480,7 +480,7 @@ func (a *App) ShareRegenerate(id string) (share.Info, error) {
 	if _, ok := a.share.Regenerate(id); !ok {
 		return share.Info{}, fmt.Errorf("该文档尚未分享")
 	}
-	info, _ := a.share.URLs(id, st.URL)
+	info, _ := a.share.URLs(id, st.URL, st.Token)
 	return info, nil
 }
 
@@ -490,6 +490,28 @@ func (a *App) ShareUpdates(id string, since int) share.Update {
 		return share.Update{}
 	}
 	return a.share.Updates(id, since)
+}
+
+// ShareStatus 返回文档是否已分享及当前版本/地址（不推送内容）；用于重启后恢复分享状态
+func (a *App) ShareStatus(id string) (share.Info, bool) {
+	if a.share == nil {
+		return share.Info{}, false
+	}
+	e, ok := a.share.Status(id)
+	if !ok {
+		return share.Info{}, false
+	}
+	st := tunnel.Info{}
+	if a.tunnel != nil {
+		st = a.tunnel.Status()
+	}
+	if st.URL != "" {
+		info, ok := a.share.URLs(id, st.URL, st.Token)
+		if ok {
+			return info, true
+		}
+	}
+	return share.Info{ID: e.ID, Title: e.Title, Version: e.Version}, true
 }
 
 // TunnelEnable 启用 aitun.cc 临时代理，并把「启用」状态持久化（下次启动自动恢复）
@@ -690,6 +712,35 @@ func (a *App) startHTTPServer() {
 	// officelib：智能体直创 API（/api/lib/doc|xls|ppt|pdf/create 与 print），
 	// 与前端"API"按钮的文档（frontend/public/SamOffice-API.md）保持一致。
 	officelib.Register(r)
+	// 根页面 + 单文件接口文档：智能体拿到公网基地址后即可看到带鉴权的调用方式
+	a.registerAPIDocs(r)
+
+	// 前端 SPA 静态服务：打开公网/本机地址即可进入完整 SamOffice 编辑器（RemoteBackend 模式）。
+	// /api 与 /s 路由优先匹配；其余路径先尝试静态文件，找不到则回退到 index.html（SPA 路由）。
+	distFS, err := fs.Sub(frontendAssets, "frontend/dist")
+	if err == nil {
+		fileServer := http.FileServer(http.FS(distFS))
+		r.NoRoute(func(c *gin.Context) {
+			p := c.Request.URL.Path
+			if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/s/") || p == "/api" || p == "/s" {
+				c.Status(http.StatusNotFound)
+				return
+			}
+			// 尝试静态文件
+			name := strings.TrimPrefix(p, "/")
+			if name == "" {
+				name = "index.html"
+			}
+			if f, oerr := distFS.Open(name); oerr == nil {
+				f.Close()
+				fileServer.ServeHTTP(c.Writer, c.Request)
+				return
+			}
+			// SPA 回退
+			c.Request.URL.Path = "/"
+			fileServer.ServeHTTP(c.Writer, c.Request)
+		})
+	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

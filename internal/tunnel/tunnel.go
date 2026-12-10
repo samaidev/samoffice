@@ -50,6 +50,7 @@ type Manager struct {
 	mu        sync.Mutex
 	dataDir   string
 	statePath string
+	pidPath   string
 	port      int
 	enabled   bool
 	token     string
@@ -65,6 +66,7 @@ func New(dataDir string) *Manager {
 	m := &Manager{
 		dataDir:   dataDir,
 		statePath: filepath.Join(dataDir, "tunnel.json"),
+		pidPath:   filepath.Join(dataDir, "aitun.pid"),
 	}
 	m.load()
 	if m.token == "" {
@@ -173,6 +175,25 @@ func (m *Manager) Start(port int) Info {
 		return info
 	}
 
+	// 清理上一次遗留的 aitun 子进程（异常退出时可能残留，导致新实例进入 standby 而拿不到 URL）
+	if raw, err := os.ReadFile(m.pidPath); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+			if proc, err := os.FindProcess(pid); err == nil {
+				_ = proc.Kill()
+				_, _ = proc.Wait()
+			}
+		}
+	}
+	_ = os.Remove(m.pidPath)
+	// 清理残留的锁文件
+	home := filepath.Join(m.dataDir, "aitun-home")
+	for _, pat := range []string{"tunnel-*.lock"} {
+		matches, _ := filepath.Glob(filepath.Join(home, pat))
+		for _, f := range matches {
+			_ = os.Remove(f)
+		}
+	}
+
 	bin, err := findBinary()
 	if err != nil {
 		m.errMsg = err.Error()
@@ -181,11 +202,20 @@ func (m *Manager) Start(port int) Info {
 		return info
 	}
 
-	home := filepath.Join(m.dataDir, "aitun-home")
 	_ = os.MkdirAll(home, 0o700)
 
 	cmd := exec.Command(bin, "-p", strconv.Itoa(port), "-no-p2p")
-	cmd.Env = append(os.Environ(), "HOME="+home, "USERPROFILE="+home)
+	// GUI 启动时 PATH 可能不完整，显式把常见目录加上，避免子进程找不到依赖
+	pathEnv := os.Getenv("PATH")
+	extra := []string{"/usr/local/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/bin", "/bin"}
+	if home != "" {
+		extra = append(extra, filepath.Join(home, "bin"), filepath.Join(home, ".local", "bin"), filepath.Join(home, ".samcommand"))
+	}
+	cmd.Env = append(os.Environ(),
+		"HOME="+home,
+		"USERPROFILE="+home,
+		"PATH="+strings.Join(append(extra, pathEnv), string(os.PathListSeparator)),
+	)
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		m.errMsg = "无法创建管道: " + err.Error()
@@ -205,6 +235,7 @@ func (m *Manager) Start(port int) Info {
 	}
 	pw.Close()
 	m.cmd = cmd
+	_ = os.WriteFile(m.pidPath, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 	m.gen++
 	gen := m.gen
 	m.url = ""
@@ -220,6 +251,7 @@ func (m *Manager) Start(port int) Info {
 		}
 		m.cmd = nil
 		m.url = ""
+		_ = os.Remove(m.pidPath)
 		if !m.stopping && err != nil {
 			if m.errMsg == "" {
 				m.errMsg = "隧道进程已退出: " + err.Error()
@@ -261,6 +293,14 @@ func (m *Manager) readOutput(r *os.File, gen int) {
 			}
 			continue
 		}
+		if strings.Contains(line, "[Standby]") && strings.Contains(line, "already running") {
+			m.mu.Lock()
+			if m.gen == gen && m.url == "" {
+				m.errMsg = "已有残留的 aitun 隧道进程占用同一通道，正在清理；请稍后重新开启"
+			}
+			m.mu.Unlock()
+			continue
+		}
 		if j := strings.Index(line, "Error:"); j >= 0 {
 			msg := strings.TrimSpace(line[j+len("Error:"):])
 			m.mu.Lock()
@@ -288,13 +328,15 @@ func (m *Manager) Stop() Info {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	}
+	_ = os.Remove(m.pidPath)
 	m.mu.Lock()
 	m.stopping = false
 	m.mu.Unlock()
 	return m.Status()
 }
 
-// 常见安装位置：PATH（pip / 安装脚本）、可执行文件同目录、macOS App 资源目录
+// 常见安装位置：PATH（pip / 安装脚本）、可执行文件同目录、macOS App 资源目录、
+// 以及 GUI 启动时 PATH 不包含的常见用户/系统目录（~/.local/bin、Homebrew 等）。
 func findBinary() (string, error) {
 	if p := os.Getenv("SAMOFFICE_AITUN_BIN"); p != "" {
 		if _, err := os.Stat(p); err == nil {
@@ -306,10 +348,29 @@ func findBinary() (string, error) {
 			return p, nil
 		}
 	}
+	home, _ := os.UserHomeDir()
 	var dirs []string
 	if exe, err := os.Executable(); err == nil {
 		d := filepath.Dir(exe)
 		dirs = append(dirs, d, filepath.Join(d, "..", "Resources"), filepath.Join(d, "..", "MacOS"))
+	}
+	dirs = append(dirs,
+		"/usr/local/bin",
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/bin",
+		"/bin",
+	)
+	if home != "" {
+		dirs = append(dirs,
+			filepath.Join(home, "bin"),
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, ".samcommand"),
+			filepath.Join(home, ".cargo", "bin"),
+		)
+	}
+	if pathEnv := os.Getenv("PATH"); pathEnv != "" {
+		dirs = append(dirs, filepath.SplitList(pathEnv)...)
 	}
 	names := []string{"aitun-client", "aitun", "aitun-client-darwin-amd64", "aitun-client-darwin-arm64", "aitun-client-windows-amd64.exe"}
 	for _, d := range dirs {
@@ -345,6 +406,7 @@ func (m *Manager) Guard() gin.HandlerFunc {
 			return
 		}
 		token := c.Query("token")
+		fromQuery := token != ""
 		if token == "" {
 			token = c.GetHeader("X-Samoffice-Token")
 		}
@@ -353,8 +415,18 @@ func (m *Manager) Guard() gin.HandlerFunc {
 				token = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 			}
 		}
+		if token == "" {
+			if ck, err := c.Cookie("samoffice_token"); err == nil {
+				token = ck
+			}
+		}
 		want := m.Token()
 		if want != "" && subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
+			// 首次通过 URL token 访问时写入 cookie，后续静态资源/API 请求自动带上
+			if fromQuery {
+				c.SetSameSite(http.SameSiteLaxMode)
+				c.SetCookie("samoffice_token", want, 7*24*3600, "/", "", false, true)
+			}
 			c.Next()
 			return
 		}
