@@ -98,3 +98,6 @@ scripts/e2e-web/r64-results.json
 # macOS / Linux 打包产物（packaging/*/build_*_app.sh 输出）
 dist-macos/
 dist-linux/
+
+# 本地编译产物（wails build 输出，勿入库）
+/samoffice
