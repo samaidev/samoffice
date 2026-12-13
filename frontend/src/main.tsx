@@ -27,9 +27,16 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err
     const text = 'BOUNDARY: ' + (err?.stack || err?.message || String(err)) + '\n' + (info?.componentStack || '')
     logError(text)
     console.error(err, info)
+    // React 捕获的错误不会再冒泡到 window.error —— 转发一个 ErrorEvent，
+    // 让 index.html 的 [err-report-v2] 覆盖层接管（带「报送错误/关闭页面」按钮）。
+    // 之前只渲染纯 <pre>：无按钮且挡死界面，用户无法报送也无法退出。
+    try {
+      window.dispatchEvent(new ErrorEvent('error', { error: err, message: err?.message || String(err) }))
+    } catch {}
   }
   render() {
     if (this.state.err) {
+      // 覆盖层由 index.html 全局错误处理渲染；这里保留极简回退（覆盖层脚本失效时仍可见）
       return <pre style={{ color: '#f44', background: '#111', padding: 16, whiteSpace: 'pre-wrap', fontFamily: 'monospace', margin: 0 }}>{'前端崩溃：\n' + (this.state.err.stack || this.state.err.message)}</pre>
     }
     return this.props.children

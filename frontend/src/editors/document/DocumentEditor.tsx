@@ -1527,7 +1527,14 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
 
   const [styles, setStyles] = useState<Record<string, StyleFormat>>(() => {
     const init: Record<string, StyleFormat> = {}
-    for (const s of (document.styles || [])) init[s.name] = styleDefToFormat(s.props)
+    // 共享会话/智能体写入的 styles 可能是 {} 或非法值（不是数组），
+    // 直接 for...of 会抛 TypeError 导致整页崩溃 —— 只接受数组且逐项校验
+    const defs = Array.isArray(document.styles) ? document.styles : []
+    for (const s of defs) {
+      if (s && typeof s === 'object' && typeof s.name === 'string' && s.name) {
+        init[s.name] = styleDefToFormat(s.props)
+      }
+    }
     return init
   })
   const [showStyles, setShowStyles] = useState(false)

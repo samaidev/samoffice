@@ -11,6 +11,7 @@ import { MarkdownHtmlEditor } from './editors/markdown/MarkdownHtmlEditor'
 import { PdfViewer } from './editors/pdf/PdfViewer'
 import { AboutPage } from './components/AboutPage'
 import { appBase } from './lib/urls'
+import { sanitizeSharedUDM } from './lib/sanitizeShared'
 import { useI18n } from './i18n'
 import { usePopupAutoFlip } from './hooks/usePopupAutoFlip'
 import { Dropdown } from './components/Dropdown'
@@ -851,7 +852,9 @@ ${t('sample.md.more')}
     const specToUDM = (content: any, title: string): any => {
       const c = content && typeof content === 'object' ? content : {}
       const udm = c.document && typeof c.document === 'object' ? c.document : c
-      if (Array.isArray(udm.blocks)) return udm
+      // 智能体写入的 UDM 可能带方言字段（inlines/text/cells/list/HeadingN/非法 styles），
+      // 进编辑器前统一归一化，避免 TypeError / ProseMirror RangeError 整页崩溃
+      if (Array.isArray(udm.blocks)) return sanitizeSharedUDM(udm)
       const metaTitle = String(udm.title || title || '智能体文档')
       const els = Array.isArray(udm.elements) ? udm.elements : []
       const runsOf = (e: any) => Array.isArray(e.runs) && e.runs.length
