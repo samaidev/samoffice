@@ -112,17 +112,26 @@ curl -H "Authorization: Bearer {{.Token}}" {{.Base}}/api/health</code></pre>
 </html>
 `))
 
-// registerAPIDocs 注册根页面与 API 文档下载。
-// 根路径此前没有 handler（404），智能体打开公网基地址无从下手，这里补上带鉴权的用法说明。
+// registerAPIDocs 注册桌面版的 API 指南页和文档页。
+// /docs 是给人看的网页（真人打开看端点表）；智能体走的是
+// /api/health 和 /api/SamOffice-API.md，那两条已在 api.Register 里注册，
+// 但桌面版需要带隧道的真实 token，所以这里在 Register 之前先注册一次，
+// Register 里的默认版会被 gin 的同名路由保护跳过（见 api.Register 的说明）。
+// 实际上为避免 gin panic，桌面版在 startHTTPServer 里改走单独注册路径：
+// 先 h.RegisterWithToken，再这里的 /docs。本函数只管 /docs。
 func (a *App) registerAPIDocs(r *gin.Engine) {
 	// API 文档页移到 /docs；根路径 / 由下方 SPA 静态服务接管（打开公网地址即进入完整编辑器）。
 	r.GET("/docs", a.apiIndex)
-	doc := func(c *gin.Context) {
-		c.Header("Cache-Control", "no-store")
-		c.Data(http.StatusOK, "text/markdown; charset=utf-8", []byte(apiDocMarkdown))
+	_ = apiDocMarkdown // 保留 embed 变量不再直接用，内容由 api.APIDocMarkdown() 提供（含指南头）
+}
+
+// agentToken 返回当前隧道 token（没有隧道时返回空字符串）。
+// 供桌面版给 /api/health 和 /api/SamOffice-API.md 的指南头拼真实 URL。
+func (a *App) agentToken() string {
+	if a.tunnel == nil {
+		return ""
 	}
-	r.GET("/api/SamOffice-API.md", doc)
-	r.GET("/SamOffice-API.md", doc)
+	return a.tunnel.Status().Token
 }
 
 func (a *App) apiIndex(c *gin.Context) {

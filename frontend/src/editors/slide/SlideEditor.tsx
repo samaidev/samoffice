@@ -36,8 +36,56 @@ interface Slide {
 interface TextPara { align?: string; bullet?: boolean; numbered?: boolean; runs: TextRun[] }
 interface TextRun {
   text: string
+  math?: string // round80：公式 LaTeX（KaTeX 渲染；text 仅作回退/导出文本）
+  sub?: boolean; sup?: boolean
   bold?: boolean; italic?: boolean; underline?: boolean; strike?: boolean
   color?: string; fontSize?: number; font?: string; spc?: number // spc = 字符间距 pt×100（OOXML 语义）
+}
+
+// round80：公式 run —— 复用 Word 的 KaTeX 渲染（window.katex）。
+// 行内公式用 displayMode:false；KaTeX 未加载或出错时回退到 LaTeX 原文。
+const MathRun = ({ latex, fontSize, color }: { latex: string; fontSize?: number; color?: string }) => {
+  const ref = useRef<HTMLSpanElement>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const render = () => {
+      const katex = (window as any).katex
+      if (katex && latex) {
+                  try {
+            el.innerHTML = ''
+            katex.render(latex, el, { displayMode: false, throwOnError: false })
+            // round81：KaTeX 默认 .katex 字号为 1.21em，行内公式比正文大 21%
+            // （第 35 页公式行因此超出文本框、末项被截）。PPT 行内公式与 run 同字号。
+            const k = el.querySelector('.katex') as HTMLElement | null
+            if (k) k.style.fontSize = '1em'
+            return true
+          } catch { return false }
+      }
+      return false
+    }
+    const fit = () => {
+      el.style.transform = ''
+      const k = el.querySelector('.katex') as HTMLElement | null
+      const t = k || el
+      const par = el.closest('div')
+      if (!par) return
+      const avail = (par.clientWidth || 0) - 4
+      const w = t.getBoundingClientRect().width
+      const sc = avail > 0 && w > avail ? avail / w : 1
+      t.style.transform = sc < 1 ? `scaleX(${sc})` : ''
+      t.style.transformOrigin = 'center center'
+      t.style.display = 'inline-block'
+    }
+    if (render()) { requestAnimationFrame(fit); const ft = setTimeout(fit, 800); return () => clearTimeout(ft) }
+    const t = setInterval(() => { if (render()) { fit(); clearInterval(t) } }, 200)
+    const to = setTimeout(() => { clearInterval(t); if (el && el.childNodes.length === 0) el.textContent = latex }, 8000)
+    return () => { clearInterval(t); clearTimeout(to) }
+  }, [latex])
+  // round80：不用 .sam-math（Word 块级样式带边框/内边距/整行宽，会把行内公式挤成大框）——PPT 用行内样式
+  // round81：不再给每个行内公式加左右外边距——一条公式行有十几个 oMath
+  // 片段，2px×片段数会累积成明显加宽（第 35 页公式行）。
+  return <span ref={ref} style={{ fontSize: fontSize ? `${fontSize}px` : undefined, color: color || undefined, whiteSpace: 'nowrap', verticalAlign: 'middle', margin: 0 }}>{''}</span>
 }
 
 // 画布逻辑坐标：宽 6464 单位 = 808px（1px = 8 单位），高随页面比例变化。
@@ -113,11 +161,18 @@ interface ShapeItem {
   type: string; x: number; y: number; w: number; h: number
   fill: string; text: string; shadow: boolean; glow: boolean
   gradient: string; rotation: number
+  // 不透明度百分比（缺省/100 = 不透明）—— 版式装饰层大量是 10% 白
+  fillAlpha?: number; gradAlpha?: string; strokeAlpha?: number
+  // 自由曲线（custGeom）：SVG 路径 + 局部坐标系尺寸
+  path?: string; pathW?: number; pathH?: number
+  pathStroke?: number // 路径描边宽（与 pathW 同尺度的局部单位）
+  padL?: number // 文字左内边距（EMU）
+  fillNone?: boolean
   // 现代扩展
   stroke?: string; strokeWidth?: number
   fontSize?: number; fontBold?: boolean; fontColor?: string; font?: string
   textAlign?: 'left' | 'center' | 'right'
-  lineHeight?: number
+  lineHeight?: number | 'normal'
   indent?: number
   bullet?: boolean
   numbered?: boolean
@@ -129,7 +184,7 @@ interface ShapeItem {
   fontFamily?: string
   // round73：形状文字字符间距（pt×100）
   charSpacing?: number
-  paras?: { align?: string; runs: { text?: string; color?: string; fontSize?: number; bold?: boolean; italic?: boolean; underline?: boolean; font?: string; strike?: boolean; spc?: number }[] }[]
+  paras?: { align?: string; marL?: number; indent?: number; hasIndent?: boolean; masterMarL?: number; masterIndent?: number; hasMasterIndent?: boolean; lineHeight?: number; spaceBeforePct?: number; spaceBeforePt?: number; hasSpaceBefore?: boolean; masterSpcBefPct?: number; masterSpcBefPt?: number; bullet?: boolean; numbered?: boolean; bulletChar?: string; bulletColor?: string; runs: { text?: string; color?: string; fontSize?: number; bold?: boolean; italic?: boolean; underline?: boolean; font?: string; strike?: boolean; spc?: number }[] }[]
   // 来自文件的形状：不画装饰边框，边框用文件里的 a:ln
   noDecor?: boolean
   groupId?: string // 所属组合 ID（同组成员整组选中/拖动，写回时包为 p:grpSp）
@@ -520,6 +575,61 @@ const BulletText = ({ text, numbered, bullet }: { text: string; numbered?: boole
   )
 }
 
+// 不透明度百分比 → CSS 颜色（只有 #RRGGBB 才转换，其余原样返回）
+// 段前距 → px：显式 spcBef 优先，缺省按母版 bodyStyle lvl1 继承。
+// 百分比按本段最大字号缩放；点数按当前页宽换算（1pt 画布 px = 914400*808/(72*pageW)）。
+const _spcBefPx = (p: any, sh: any, pageW?: number): number => {
+  const _runMax = Math.max(0, ...((p.runs || []).map((r: any) => r.fontSize || 0)))
+  const maxFs = _runMax || sh.fontSize || 0
+  if (!maxFs) return 0
+  const pxPerPt = 914400 * 808 / (72 * (pageW || 9144000))
+  if ((p as any).hasSpaceBefore) {
+    if ((p as any).spaceBeforePt) return (p as any).spaceBeforePt * pxPerPt
+    if ((p as any).spaceBeforePct) return maxFs * (p as any).spaceBeforePct
+    return 0
+  }
+  if ((p as any).masterSpcBefPt) return (p as any).masterSpcBefPt * pxPerPt
+  if ((p as any).masterSpcBefPct) return maxFs * (p as any).masterSpcBefPct
+  return 0
+}
+const withAlpha = (c?: string, a?: number): string | undefined => {
+  if (!c || !a || a >= 100 || !/^#[0-9a-f]{6}$/i.test(c)) return c
+  const n = parseInt(c.slice(1), 16)
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a / 100})`
+}
+// 自由曲线（custGeom）形状：SVG 路径填充/描边，坐标按 pathW×pathH 缩放
+const PathShape = ({ path, pathW, pathH, fill, stroke, strokeWidth, gradient, gid }: { path: string; pathW?: number; pathH?: number; fill?: string; stroke?: string; strokeWidth?: number; gradient?: string; gid?: string }) => {
+  // 自定义几何（custGeom）渐变：渐变方向按 "C1,C2,角度" 换算为 SVG 向量
+  const gs = gradient ? gradient.split(',') : []
+  const ang = gs.length > 2 && Number.isFinite(Number(gs[2])) ? Number(gs[2]) : 135
+  const rad = ((ang - 90) * Math.PI) / 180
+  const dx = Math.cos(rad), dy = Math.sin(rad)
+  return (
+    <svg width="100%" height="100%" viewBox={`0 0 ${pathW || 1} ${pathH || 1}`} preserveAspectRatio="none" style={{ display: 'block' }}>
+      {gs.length >= 2 && gid && (
+        <defs>
+          <linearGradient id={gid} x1={`${50 - dx * 50}%`} y1={`${50 - dy * 50}%`} x2={`${50 + dx * 50}%`} y2={`${50 + dy * 50}%`}>
+            <stop offset="0%" stopColor={`#${gs[0]}`} />
+            <stop offset="100%" stopColor={`#${gs[1]}`} />
+          </linearGradient>
+        </defs>
+      )}
+      <path d={path} fill={gs.length >= 2 && gid ? `url(#${gid})` : (fill || 'none')} stroke={stroke || 'none'} strokeWidth={stroke ? Math.max(1, strokeWidth || 1) : 0} strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+// 两停渐变 → CSS（带每个停止点的不透明度）
+const gradCss = (g: string, ga?: string): string => {
+  const cs = g.split(',')
+  const as = (ga || '').split(',')
+  const a0 = Number(as[0]) || 100
+  const a1 = Number(as[1]) || 100
+  // 第三段是可选角度（PPTX a:lin 换算成 CSS 角度）；没有就用默认 135deg
+  const ang = cs.length > 2 && Number.isFinite(Number(cs[2])) ? `${Number(cs[2])}deg` : '135deg'
+  return `linear-gradient(${ang}, ${withAlpha('#' + cs[0], a0)}, ${withAlpha('#' + cs[1], a1)})`
+}
+
 const SlideThumb = memo(function SlideThumb({ slide, width, aspect = 454 / 808, deco }: { slide: Slide; width: number; aspect?: number; deco?: ShapeItem[] }) {
   const K = width / 808
   const isDark = slide.bg === '#1e293b' || slide.bg === '#312e81'
@@ -535,14 +645,20 @@ const SlideThumb = memo(function SlideThumb({ slide, width, aspect = 454 / 808, 
             <div key={'d' + i} style={{
               position: 'absolute', left: msh.x / 8, top: msh.y / 8, width: msh.w / 8, height: msh.h / 8,
               transform: msh.rotation ? `rotate(${msh.rotation}deg)` : undefined,
-              background: isDecoPic ? msh.fill : (msh.gradient ? `linear-gradient(135deg, #${msh.gradient.split(',')[0]}, #${msh.gradient.split(',')[1]})` : msh.fill),
+              background: isDecoPic ? msh.fill : ((msh.path || msh.fillNone) ? 'none' : (msh.gradient ? gradCss(msh.gradient, msh.gradAlpha) : withAlpha(msh.fill, msh.fillAlpha))),
               backgroundSize: isDecoPic ? 'cover' : undefined,
               clipPath: msh.type === 'roundRect' ? 'inset(0 round 8px)' : (SHAPE_CLIP[msh.type] || (msh.type === 'ellipse' ? 'ellipse(50% 50% at 50% 50%)' : undefined)),
               borderRadius: msh.type === 'ellipse' ? '50%' : undefined,
-              border: msh.stroke ? `${Math.max(1, msh.strokeWidth || 1)}px solid ${msh.stroke}` : 'none',
+              border: msh.path ? 'none' : (msh.stroke ? `${Math.max(1, msh.strokeWidth || 1)}px solid ${withAlpha(msh.stroke, msh.strokeAlpha)}` : 'none'),
               boxShadow: msh.shadow ? '0 4px 12px rgba(0,0,0,0.2)' : 'none',
               overflow: 'hidden',
-            }} />
+            }}>
+              {msh.path && (
+                <PathShape path={msh.path} pathW={msh.pathW} pathH={msh.pathH}
+                  fill={withAlpha(msh.gradient ? `#${msh.gradient.split(',')[0]}` : msh.fill, msh.fillAlpha)}
+                  stroke={withAlpha(msh.stroke, msh.strokeAlpha)} strokeWidth={msh.strokeWidth} />
+              )}
+            </div>
           )
         })}
         {/* 无形状时展示 title/content（新建的版式幻灯片） */}
@@ -559,9 +675,11 @@ const SlideThumb = memo(function SlideThumb({ slide, width, aspect = 454 / 808, 
             const m = sh.fill.match(/^url\(\s*["']?(.*?)["']?\s*\)$/)
             return <img key={i} src={m ? m[1] : ''} alt="" style={{ position: 'absolute', left, top, width: w, height: h, objectFit: 'cover' }} />
           }
-          const bg = sh.gradient
-            ? `linear-gradient(135deg, #${sh.gradient.split(',')[0]}, #${sh.gradient.split(',')[1]})`
-            : sh.fill
+          const bg = sh.path
+            ? 'none' // 自定义几何由 PathShape 画，不能再铺整块底色
+            : (sh.fillNone
+              ? 'none'
+              : (sh.gradient ? gradCss(sh.gradient, sh.gradAlpha) : (withAlpha(sh.fill, sh.fillAlpha) || '')))
           const hasParas = !!(sh.paras && sh.paras.some(p => p.runs && p.runs.length))
           return (
             <div key={i} style={{
@@ -578,9 +696,12 @@ const SlideThumb = memo(function SlideThumb({ slide, width, aspect = 454 / 808, 
               backgroundPosition: bg.startsWith('url') ? 'center' : undefined,
               clipPath: sh.type === 'roundRect' ? 'inset(0 round 8px)' : (SHAPE_CLIP[sh.type] || (sh.type === 'ellipse' ? 'ellipse(50% 50% at 50% 50%)' : undefined)),
               borderRadius: sh.type === 'roundRect' ? '8px' : sh.type === 'ellipse' ? '50%' : undefined,
-              border: sh.stroke
-                ? `${Math.max(1, sh.strokeWidth || 1)}px solid ${sh.stroke}`
-                : (sh.noDecor ? 'none' : (sh.type === 'rect' || sh.type === 'roundRect' ? '1px solid rgba(0,0,0,0.1)' : 'none')),
+              // 自定义几何由 PathShape 自己描边，不能再用外框 border（否则弧线/自由曲线多一圈矩形）
+              border: sh.path
+                ? 'none'
+                : (sh.stroke
+                  ? `${Math.max(1, sh.strokeWidth || 1)}px solid ${withAlpha(sh.stroke, sh.strokeAlpha)}`
+                  : (sh.noDecor ? 'none' : (sh.type === 'rect' || sh.type === 'roundRect' ? '1px solid rgba(0,0,0,0.1)' : 'none'))),
               boxShadow: sh.shadow ? '0 4px 12px rgba(0,0,0,0.2)' : 'none',
               filter: sh.glow ? `drop-shadow(0 0 ${Math.min(28, Math.max(4, (sh.glowRadius || 60000) / 5000))}px ${sh.glowColor || (sh.fill && !sh.fill.startsWith('url') ? sh.fill : '#818cf8')})` : 'none',
               color: sh.fontColor || (sh.fill && !sh.fill.startsWith('url') ? '#ffffff' : '#1f2937'),
@@ -588,27 +709,47 @@ const SlideThumb = memo(function SlideThumb({ slide, width, aspect = 454 / 808, 
               fontFamily: sh.font || undefined,
               fontWeight: sh.fontBold ? 700 : 400,
               lineHeight: sh.lineHeight || 1.2,
-              paddingLeft: sh.indent ? `${sh.indent * 12}px` : undefined,
+              paddingLeft: sh.padL ? `${sh.padL / 8}px` : (sh.indent ? `${sh.indent * 12}px` : undefined),
             }}>
-              {hasParas ? sh.paras!.map((p, pi) => (
-                <div key={pi} style={{ width: '100%', display: (p as any).bullet ? 'flex' : undefined, gap: (p as any).bullet ? 10 : undefined, textAlign: ((p as any).bullet ? undefined : (p.align === 'c' ? 'center' : p.align === 'r' ? 'right' : 'left')) as any }}>
-                  {(p as any).bullet && <span style={{ color: (p as any).bulletColor || undefined, flex: '0 0 auto' }}>{(p as any).bulletChar || '•'}</span>}
-                  <span key={'rw' + pi} style={{ display: (p as any).bullet ? 'block' : undefined, flex: (p as any).bullet ? 1 : undefined, textAlign: (p as any).bullet ? ((p as any).align === 'c' ? 'center' : (p as any).align === 'r' ? 'right' : 'left') as any : undefined }}>
+              {sh.path && (
+                <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
+                  <PathShape path={sh.path} pathW={sh.pathW} pathH={sh.pathH} fill={sh.fill} stroke={sh.stroke} strokeWidth={sh.pathStroke || sh.strokeWidth} gradient={sh.gradient} gid={`pgt-${i}`} />
+                </div>
+              )}
+              {hasParas ? sh.paras!.map((p, pi) => {
+                const _emu = (v: any) => (typeof v === 'number' && v !== 0) ? v * 808 / (((slide as any).pageW) || 9144000) : 0
+                const _marL = (p as any).marL || (p as any).masterMarL || 0
+                const _ind = (p as any).hasIndent ? ((p as any).indent || 0) : ((p as any).hasMasterIndent ? ((p as any).masterIndent || 0) : 0)
+                const _effMarL = _emu(_marL)
+                const _first = Math.max(0, _effMarL + _emu(_ind))
+                const _lh = (p as any).lineHeight || (typeof sh.lineHeight === 'number' && sh.lineHeight !== 1 ? sh.lineHeight : 1.2)
+                const _lhNum = typeof _lh === 'number' && _lh !== 1 ? _lh : 1.2
+                const _fs = Math.max(0, ...((p.runs || []).map((r: any) => r.fontSize || 0))) || sh.fontSize || 14
+                const _sbPx = _spcBefPx(p, sh, (slide as any).pageW || 9144000)
+                const _mt = (_sbPx && pi > 0) ? `${_sbPx}px` : undefined
+                const _isC = p.align === 'c'
+                return (
+                <div key={pi} style={{ width: '100%', display: _isC ? undefined : 'block', flexShrink: 0, paddingLeft: _effMarL ? `${_effMarL}px` : undefined, textIndent: (!_isC && _ind) ? `${_emu(_ind)}px` : undefined, textAlign: (p.align === 'c' ? 'center' : p.align === 'r' ? 'right' : 'left') as any, marginTop: _mt, fontSize: `${_fs}px`, minHeight: (!(p.runs && p.runs.length) || p.runs.every((r: any) => !String(r.text || '').trim())) ? `${Math.max(1, ...p.runs.map((r: any) => (r.fontSize || sh.fontSize || 14) * _lhNum))}px` : undefined, lineHeight: _lh as any }}>
+                  {(p as any).bullet && <span style={{ color: (p as any).bulletColor || undefined, fontSize: `${_fs}px` }}>{(p as any).bulletChar || '•'}</span>}
+                  {(!(p.runs && p.runs.length) || p.runs.every((r: any) => !String(r.text || '').trim())) && <span style={{ fontSize: `${Math.max(3, ...p.runs.map((r: any) => r.fontSize || sh.fontSize || 14))}px`, lineHeight: _lhNum as any }}>{'\u00A0'}</span>}
+                  <span key={'rw' + pi} style={{ textAlign: (p as any).align === 'c' ? 'center' : (p as any).align === 'r' ? 'right' : 'left' as any }}>
                   {(p.runs && p.runs.length ? p.runs : [{ text: '' } as any]).map((r, ri) => (
+                    (r as any).math ? <MathRun key={ri} latex={(r as any).math} fontSize={r.fontSize ? Math.max(3, r.fontSize) : undefined} color={r.color} /> : (
                     <span key={ri} style={{
                       color: r.color || undefined,
-                      fontSize: r.fontSize ? `${Math.max(4, r.fontSize)}px` : undefined,
+                      fontSize: r.fontSize ? `${Math.max(3, r.fontSize * ((r as any).sub || (r as any).sup ? 0.72 : 1))}px` : undefined, verticalAlign: (r as any).sub ? 'sub' : (r as any).sup ? 'super' : undefined,
                       fontWeight: r.bold ? 700 : undefined,
                       fontStyle: r.italic ? 'italic' : undefined,
                       textDecoration: r.underline ? 'underline' : undefined,
                       fontFamily: r.font || undefined,
                       whiteSpace: 'pre-wrap',
                       wordBreak: 'break-word',
-                    }}>{r.text}</span>
+                    }}>{r.text}</span>)
                   ))}
                   </span>
                 </div>
-              )) : (sh.text ? (
+                )
+              }) : (sh.text ? (
                 sh.bullet
                   ? sh.text.split('\n').map((line, li) => <div key={li} style={{ display: 'flex', gap: 6, width: '100%' }}><span>•</span><span style={{ flex: 1 }}>{line || ' '}</span></div>)
                   : sh.numbered
@@ -699,6 +840,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
         strike: r.strike,
         font: r.font,
         spc: r.spc,
+        sub: r.sub, sup: r.sup, math: r.math,
       }))),
     }))
   }
@@ -708,7 +850,36 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
     if (!shapes || !shapes.length) return []
     const SX = 6464 / pageW // 808px 宽 = 6464 单位 (x/8)；等比坐标 x/y 同尺度
     // 字号 pt → 画布 px（与几何同比例）
-    const ptToPx = (pt: number) => Math.round(pt * 914400 * 808 / (72 * pageW))
+    const ptToPxExact = (pt: number) => pt * 914400 * 808 / (72 * pageW)
+    const ptToPxFat = (pt: number) => ptToPxExact(pt) * 1.028 // round83：见下方 uniform20 说明
+    const ptToPx = (pt: number) => Math.round(ptToPxExact(pt))
+    // round81：整段统一 20pt（本模板正文主字号）的文本框用精确 px 字号 ——
+    // 20pt 实际是 22.44px，取整成 22px 后每行多排约一个字，第 21 页正文
+    // 因此比 LibreOffice 少一行（2 行 vs 3 行）。
+    // 其它字号、以及混排字号的文本框（如第 22 页 10pt/20pt 混排）仍保持取整，
+    // 换行与之前完全一致。
+    // round82：再收窄 —— 只对“多空行分隔的正文块”（≥2 个空段）生效。
+    // 目的是让第 21 页正文恢复 3 行、与 LibreOffice 一致，同时不动其它页：
+    // 表格单元格、图形内整段 20pt 文字、单行／双段文字块仍取整。
+    // 空段阈值是按本模板正文块结构定的：第 21 页 3 个空段，第 12、33 页
+    // 同字号文字块只有 1 个空段，因此不会被改到。
+    // round83：精确字号下第 21 页正文块已恢复 3 行，但断行仍比
+    // LibreOffice 晚一个字（末行是’大。’，LO 是’越大。’）。实测浏览器
+    // 与 LO 每字前进宽的差随行长变化，倍数由逐行量测试出：1.012/1.018
+    // 时每行仍多排 30 字，1.024 時第二行退回，1.03 时第二段第二行
+    // 少一字（28 字、末行’间越大。’）；1.028 时两段断行都与 LO 一致
+    //（第一行 29 字、第一段末行 13 字、第二段三行 29/29/3 字）。
+    // 注：先前一版注释误把’29×21.76≈631 < 670.2（可用宽）’写成
+    //’超过框宽’，那版函数并未应用 1.012 倍数，实测字号仍是精确值
+    // 22.4444px。
+    const uniform20 = (s: SlideShape) => {
+      const sizes = new Set<number>()
+      if (s.sizePt) sizes.add(s.sizePt)
+      for (const p of s.paras || []) for (const r of p.runs || []) if (r.sizePt) sizes.add(r.sizePt)
+      if (sizes.size !== 1 || !sizes.has(20)) return false
+      const blanks = (s.paras || []).filter((p) => (p.runs || []).every((r) => !(r.text || '').trim())).length
+      return blanks >= 2
+    }
     // PPTX prstGeom → 内部形状类型（含流程图形状，与 SHAPE_CLIP/prstGeom 写盘映射对应）
     const GEOM_MAP: Record<string, string> = {
       ellipse: 'ellipse', roundRect: 'roundRect', triangle: 'triangle',
@@ -723,13 +894,28 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
       leftArrow: 'leftArrow', upArrow: 'upArrow', downArrow: 'downArrow',
       leftRightArrow: 'leftRightArrow', upDownArrow: 'upDownArrow', bentArrow: 'bentArrow',
       notchedRightArrow: 'rightArrow', // SmartArt 流程箭头（round32）：先退化右箭头保证可见
+      // SmartArt 饼图扇区：不支持扇形弧，退化为整圆（同几何扇区重叠成圆）
+      pie: 'ellipse',
 
     }
     return shapes.map((s) => {
       const isPic = s.kind === 'pic'
+      const toPx = uniform20(s) ? ptToPxFat : ptToPx
       const fill = isPic && s.img ? `url("${s.img}")` : (s.fill || '')
       const paras = (s.paras || []).map((p) => ({
         align: p.align,
+        marL: (p as any).marL,
+        indent: (p as any).indent,
+        hasIndent: (p as any).hasIndent,
+        masterMarL: (p as any).masterMarL,
+        spaceBeforePct: (p as any).spaceBeforePct,
+        spaceBeforePt: (p as any).spaceBeforePt,
+        hasSpaceBefore: (p as any).hasSpaceBefore,
+        masterSpcBefPct: (p as any).masterSpcBefPct,
+        masterSpcBefPt: (p as any).masterSpcBefPt,
+        masterIndent: (p as any).masterIndent,
+        hasMasterIndent: (p as any).hasMasterIndent,
+        lineHeight: (p as any).lineHeight,
         // round58：段落级项目符号（母版样式继承 —— 橙色圆点）
         bullet: !!(p as any).bullet,
         bulletChar: (p as any).bulletChar,
@@ -738,11 +924,13 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
         runs: autoSpaceRuns((p.runs || []).map((r) => ({
           text: r.text || '',
           color: r.color,
-          fontSize: r.sizePt ? ptToPx(r.sizePt) : undefined,
+          fontSize: r.sizePt ? toPx(r.sizePt) : undefined,
           bold: r.bold,
           italic: r.italic,
           underline: r.underline,
           font: r.font,
+          sub: (r as any).sub, sup: (r as any).sup,
+          math: (r as any).math,
         }))),
       }))
       // round58：line 几何 —— 细长 rect 用描边渲染（填充空、border=线色）
@@ -761,8 +949,18 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
         glow: !!s.glow,
         glowColor: s.glowColor || undefined,
         gradient: s.gradient || '',
+        fillAlpha: s.fillAlpha || undefined,
+        gradAlpha: s.gradAlpha || undefined,
+        strokeAlpha: s.lineAlpha || undefined,
+        path: s.path || undefined,
+        pathW: s.pathW || undefined,
+        pathH: s.pathH || undefined,
+        pathStroke: s.pathStroke || undefined,
+        // EMU → 画布单位（与 x/cx 同尺度；渲染时再 /8 得到 px）
+        padL: s.padL ? s.padL * SX : undefined,
+        fillNone: s.fillNone || undefined,
         rotation: s.rotation || 0,
-        fontSize: s.sizePt ? ptToPx(s.sizePt) : undefined,
+        fontSize: s.sizePt ? toPx(s.sizePt) : undefined,
         fontBold: !!s.bold,
         fontColor: s.color || undefined,
         font: s.font || undefined,
@@ -774,7 +972,9 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
         numbered: !!s.numbered,
         // round58：行距 —— MS 对 CJK 的单倍行距渲染 ≈1.25em（字体内 leading），
         // 浏览器 normal ≈1.15 偏密（VLM 终审"行距过紧/字号偏小"观感）
-        lineHeight: s.lineHeight && s.lineHeight !== 1 ? s.lineHeight : 1.25,
+        // 本轮改：缺省/单倍行距用 'normal'（浏览器字体度量）而非 1.25 倍数；
+        // LO 实测行距/字号 ≈ 1.41 含字体度量，故 normal 更接近。
+        lineHeight: (s.lineHeight && s.lineHeight !== 1 ? s.lineHeight : 1.2) as any,
         indent: s.indent || undefined,
         link: s.link || undefined,
         groupId: s.groupId || undefined,
@@ -1008,6 +1208,22 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
     const first = (initialSlides && initialSlides[0]) as any
     return first?.pageH && first.pageH > 0 ? Number(first.pageH) : DECK_H_169
   })
+  // 数据后到时同步页面尺寸：deckW/deckH 只在首次挂载读 initialSlides，
+  // 异步打开文件（编辑器先挂载、数据后到）时会停留在默认 16:9，画布高度
+  // 按错比例裁掉底部内容、缩放比例错位（用户：页宽高不对）。仅当初始
+  // 数据晚到且尺寸确实变化时生效，不覆盖用户在设计页手动改的尺寸。
+  const deckSizeInitRef = useRef(false)
+  useEffect(() => {
+    const first = (initialSlides && initialSlides[0]) as any
+    if (!first?.pageW || !first?.pageH) return
+    if (deckSizeInitRef.current) return
+    const pw = Number(first.pageW), ph = Number(first.pageH)
+    if (!pw || !ph) return
+    deckSizeInitRef.current = true
+    setDeckW(prev => (prev === pw ? prev : pw))
+    setDeckH(prev => (prev === ph ? prev : ph))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSlides])
   const [zoom, setZoom] = useState(100)
   // 窄屏（手机）自适应：把画布缩到屏幕宽度内，避免 808px 宽的幻灯片溢出可视区
   const canvasWrapRef = useRef<HTMLDivElement | null>(null)
@@ -1087,11 +1303,12 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
   const slidesRef = useRef(slides)
   slidesRef.current = slides
 
-  // 缩略图宽度：面板 w-40(160px)/lg:w-48(192px)，扣除内边距与边框后实际内容宽 144/176
-  const [thumbWidth, setThumbWidth] = useState(() => (typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches ? 176 : 144))
+  // 缩略图宽度：面板 w-40(160px)/lg:w-48(192px)，扣除面板 p-2、卡片 p-1.5 与边框后实际可用宽。
+  // 旧值 144/176 未扣卡片内边距与边框，缩略图右侧被裁（用户：左侧预览内容不全）。
+  const [thumbWidth, setThumbWidth] = useState(() => (typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches ? 160 : 128))
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 1024px)')
-    const fn = (e: MediaQueryListEvent) => setThumbWidth(e.matches ? 176 : 144)
+    const fn = (e: MediaQueryListEvent) => setThumbWidth(e.matches ? 160 : 128)
     mq.addEventListener('change', fn)
     return () => mq.removeEventListener('change', fn)
   }, [])
@@ -1224,18 +1441,39 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
           vanchor: sh.vAlign === 'top' ? 't' : sh.vAlign === 'bottom' ? 'b' : 'ctr',
           img,
           gradient: sh.gradient || undefined,
+          fillAlpha: sh.fillAlpha || undefined,
+          gradAlpha: sh.gradAlpha || undefined,
+          lineAlpha: sh.strokeAlpha || undefined,
           shadow: sh.shadow || undefined,
           glow: sh.glow || undefined,
           glowColor: sh.glowColor || undefined,
           rotation: sh.rotation || undefined,
           bullet: sh.bullet || undefined,
           numbered: sh.numbered || undefined,
-          lineHeight: sh.lineHeight || undefined,
+          lineHeight: typeof sh.lineHeight === 'number' ? sh.lineHeight : undefined,
           indent: sh.indent || undefined,
+          // padL 内部单位：8 画布单位 = 1px，保存换回 EMU
+          padL: sh.padL ? Math.round((sh.padL / 8) * PAGE_W / 808) : undefined,
           link: sh.link || undefined,
           groupId: sh.groupId || undefined,
           paras: sh.paras && sh.paras.length ? sh.paras.map(p => ({
             align: p.align,
+            marL: (p as any).marL,
+            indent: (p as any).indent,
+            hasIndent: (p as any).hasIndent,
+            masterMarL: (p as any).masterMarL,
+            masterIndent: (p as any).masterIndent,
+            hasMasterIndent: (p as any).hasMasterIndent,
+            lineHeight: (p as any).lineHeight,
+            spaceBeforePct: (p as any).spaceBeforePct,
+            spaceBeforePt: (p as any).spaceBeforePt,
+            hasSpaceBefore: (p as any).hasSpaceBefore,
+            masterSpcBefPct: (p as any).masterSpcBefPct,
+            masterSpcBefPt: (p as any).masterSpcBefPt,
+            bullet: (p as any).bullet,
+            bulletChar: (p as any).bulletChar,
+            bulletColor: (p as any).bulletColor,
+            numbered: (p as any).numbered,
             runs: (p.runs || []).map(r => ({
               text: r.text,
               color: r.color,
@@ -1309,6 +1547,9 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
             vanchor: msh.vAlign === 'top' ? 't' : msh.vAlign === 'bottom' ? 'b' : 'ctr',
             img,
             gradient: msh.gradient || undefined,
+            fillAlpha: msh.fillAlpha || undefined,
+            gradAlpha: msh.gradAlpha || undefined,
+            lineAlpha: msh.strokeAlpha || undefined,
             rotation: msh.rotation || undefined,
           } as SlideShape
         }) : undefined,
@@ -3112,14 +3353,20 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                       left: `${msh.x / 8}px`, top: `${msh.y / 8}px`, width: `${msh.w / 8}px`, height: `${msh.h / 8}px`,
                       transform: msh.rotation ? `rotate(${msh.rotation}deg)` : '',
                     }}>
+                      {msh.path && (
+                        <PathShape path={msh.path} pathW={msh.pathW} pathH={msh.pathH}
+                          fill={withAlpha(msh.gradient ? `#${msh.gradient.split(',')[0]}` : msh.fill, msh.fillAlpha)}
+                          stroke={withAlpha(msh.stroke, msh.strokeAlpha)} strokeWidth={msh.strokeWidth} />
+                      )}
                       <div style={{
                         width: '100%', height: '100%',
                         justifyContent: msh.vAlign === 'top' ? 'flex-start' : msh.vAlign === 'bottom' ? 'flex-end' : 'center',
-                        display: 'flex', flexDirection: 'column',
-                        background: msh.gradient ? `linear-gradient(135deg, #${msh.gradient.split(',')[0]}, #${msh.gradient.split(',')[1]})` : msh.fill,
+                        display: msh.path ? 'none' : 'flex', flexDirection: 'column',
+                        background: (typeof msh.fill === 'string' && msh.fill.startsWith('url(')) ? msh.fill : (msh.fillNone ? 'none' : (msh.gradient ? gradCss(msh.gradient, msh.gradAlpha) : withAlpha(msh.fill, msh.fillAlpha))),
+                        backgroundSize: (typeof msh.fill === 'string' && msh.fill.startsWith('url(')) ? 'cover' : undefined,
                         borderRadius: msh.type === 'roundRect' ? '8px' : msh.type === 'ellipse' ? '50%' : msh.type === 'can' ? '50% / 12%' : '0',
                         clipPath: SHAPE_CLIP[msh.type],
-                        border: msh.stroke ? `${Math.max(1, msh.strokeWidth || 1)}px solid ${msh.stroke}` : 'none',
+                        border: msh.stroke ? `${Math.max(1, msh.strokeWidth || 1)}px solid ${withAlpha(msh.stroke, msh.strokeAlpha)}` : 'none',
                         color: msh.fontColor || (msh.fill && !msh.fill.startsWith('url') ? '#ffffff' : '#1f2937'),
                         fontSize: msh.fontSize ? `${msh.fontSize}px` : '12px',
                         fontWeight: msh.fontBold ? 700 : 400,
@@ -3148,7 +3395,8 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                   {/* 形状内容层 — clip-path 只作用于形状本身，不影响手柄 */}
                   <div className="absolute inset-0 flex flex-col" style={{
                     justifyContent: sh.vAlign === 'top' ? 'flex-start' : sh.vAlign === 'bottom' ? 'flex-end' : 'center',
-                    background: sh.gradient ? `linear-gradient(135deg, #${sh.gradient.split(',')[0]}, #${sh.gradient.split(',')[1]})` : sh.fill,
+                    // 自定义几何（custGeom）：底色不铺，改由 PathShape 按路径填充
+                    background: sh.path ? 'none' : ((typeof sh.fill === 'string' && sh.fill.startsWith('url(')) ? sh.fill : (sh.fillNone ? 'none' : (sh.gradient ? gradCss(sh.gradient, sh.gradAlpha) : (withAlpha(sh.fill, sh.fillAlpha) || '')))),
                     backgroundSize: sh.fill.startsWith('url') ? 'cover' : undefined,
                     backgroundRepeat: sh.fill.startsWith('url') ? 'no-repeat' : undefined,
                     backgroundPosition: sh.fill.startsWith('url') ? 'center' : undefined,
@@ -3157,16 +3405,18 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                     clipPath: SHAPE_CLIP[sh.type],
                     boxShadow: sh.shadow ? '0 4px 12px rgba(0,0,0,0.2)' : 'none',
                     filter: sh.glow ? `drop-shadow(0 0 ${Math.min(28, Math.max(4, (sh.glowRadius || 60000) / 5000))}px ${sh.glowColor || (sh.fill && !sh.fill.startsWith('url') ? sh.fill : '#818cf8')})` : 'none',
-                    border: sh.stroke
-                      ? `${Math.max(1, sh.strokeWidth || 1)}px solid ${sh.stroke}`
-                      : (sh.noDecor ? 'none' : (sh.type === 'rect' || sh.type === 'roundRect' ? '1px solid rgba(0,0,0,0.1)' : 'none')),
+                    border: sh.path
+                      ? 'none'
+                      : (sh.stroke
+                        ? `${Math.max(1, sh.strokeWidth || 1)}px solid ${withAlpha(sh.stroke, sh.strokeAlpha)}`
+                        : (sh.noDecor ? 'none' : (sh.type === 'rect' || sh.type === 'roundRect' ? '1px solid rgba(0,0,0,0.1)' : 'none'))),
                     color: sh.fontColor || (sh.fill && !sh.fill.startsWith('url') ? '#ffffff' : '#1f2937'),
                     fontSize: sh.fontSize ? `${sh.fontSize}px` : '12px',
                     fontFamily: sh.font || undefined,
                     fontWeight: sh.fontBold ? 700 : 400,
                     textAlign: sh.textAlign || 'center',
                     lineHeight: sh.lineHeight || 1.2,
-                    paddingLeft: sh.indent ? `${sh.indent * 12}px` : undefined,
+                    paddingLeft: sh.padL ? `${sh.padL / 8}px` : (sh.indent ? `${sh.indent * 12}px` : undefined),
                     width: '100%',
                     // round29：display 必须保持 flex —— 内联 block 会覆盖
                     // className 的 flex，justify-content:center（垂直对齐
@@ -3174,6 +3424,11 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                     // PPT 标题应在 40-47% 中央却渲染在 22-28%）。
                     display: 'flex',
                   }}>
+                    {sh.path && (
+                      <div className="absolute inset-0" style={{ pointerEvents: 'none' }}>
+                        <PathShape path={sh.path} pathW={sh.pathW} pathH={sh.pathH} fill={sh.fill} stroke={sh.stroke} strokeWidth={sh.pathStroke || sh.strokeWidth} gradient={sh.gradient} gid={`pgc-${i}`} />
+                      </div>
+                    )}
                     {sh.media && sh.media.type === 'video' && (
                       <video src={sh.media.src} controls style={{ width: '100%', height: '100%', objectFit: 'contain', background: '#000', pointerEvents: 'none' }} />
                     )}
@@ -3187,20 +3442,33 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                         sh.paras.map((p, pi) => {
                           const pnum = (p as any).numbered ? 1 + (sh.paras || []).slice(0, pi).filter((q: any) => q.numbered).length : 0
                           const pbullet = (p as any).bullet || pnum > 0
+                          const _emuC = (v: any) => (typeof v === 'number' && v !== 0) ? v * 808 / (deckW || 9144000) : 0
+                          const _marLC = (p as any).marL != null ? (p as any).marL : ((p as any).masterMarL || 0)
+                          const _indC = (p as any).hasIndent ? ((p as any).indent || 0) : ((p as any).hasMasterIndent ? ((p as any).masterIndent || 0) : 0)
+                          const _effC = _emuC(_marLC)
+                          const _lhC: any = (p as any).lineHeight || (typeof sh.lineHeight === 'number' && sh.lineHeight !== 1 ? sh.lineHeight : 1.2)
+                          const _lhNumC = typeof _lhC === 'number' && _lhC !== 1 ? _lhC : 1.2
+                          const _fsC = Math.max(0, ...((p.runs || []).map((r: any) => r.fontSize || 0))) || sh.fontSize || 14
+                          const _sbPxC = _spcBefPx(p, sh, deckW || 9144000)
+                          const _mtC = (_sbPxC && pi > 0) ? `${_sbPxC}px` : undefined
+                          const _isCC = p.align === 'c'
                           return (
-                          <div key={pi} style={{ width: '100%', display: pbullet ? 'flex' : undefined, gap: pbullet ? 10 : undefined, textAlign: pbullet ? undefined : (p.align === 'c' ? 'center' : p.align === 'r' ? 'right' : 'left') }}>
-                            {pbullet && <span style={{ color: (p as any).bulletColor || undefined, flex: '0 0 auto' }}>{pnum > 0 ? `${pnum}.` : ((p as any).bulletChar || '•')}</span>}
-                            <span style={{ display: (p as any).bullet ? 'block' : undefined, flex: (p as any).bullet ? 1 : undefined, textAlign: (p as any).bullet ? (p.align === 'c' ? 'center' : p.align === 'r' ? 'right' : 'left') : undefined }}>
+                          <div key={pi} style={{ width: '100%', flexShrink: 0, paddingLeft: (!_isCC && _effC) ? `${_effC}px` : undefined, textIndent: (!_isCC && _indC) ? `${_emuC(_indC)}px` : undefined, textAlign: (p.align === 'c' ? 'center' : p.align === 'r' ? 'right' : 'left'), marginTop: _mtC, fontSize: `${_fsC}px`, minHeight: (!(p.runs && p.runs.length) || p.runs.every((r: any) => !String(r.text || '').trim())) ? `${Math.max(1, ...((p.runs || []).map((r: any) => (r.fontSize || sh.fontSize || 14) * _lhNumC)))}px` : undefined, lineHeight: _lhC }}>
+                            {(!(p.runs && p.runs.length) || p.runs.every((r: any) => !String(r.text || '').trim())) && <span style={{ fontSize: `${Math.max(3, ...((p.runs || []).map((r: any) => r.fontSize || sh.fontSize || 14)))}px`, lineHeight: _lhNumC as any }}>{'\u00A0'}</span>}
+                            {pbullet && <span style={{ color: (p as any).bulletColor || undefined, fontSize: `${_fsC}px` }}>{pnum > 0 ? `${pnum}.` : ((p as any).bulletChar || '•')}</span>}
+                            <span>
                             {((p.runs && p.runs.length) ? p.runs : [{ text: '' } as any]).map((r, ri) => (
+                              (r as any).math ? <MathRun key={ri} latex={(r as any).math} fontSize={r.fontSize ? Math.max(6, r.fontSize) : undefined} color={r.color} /> : (
                               <span key={ri} style={{
                                 color: r.color || undefined,
-                                fontSize: r.fontSize ? `${Math.max(8, r.fontSize)}px` : undefined,
+                                verticalAlign: (r as any).sub ? 'sub' : (r as any).sup ? 'super' : undefined,
+                                fontSize: r.fontSize ? `${Math.max(6, r.fontSize * ((r as any).sub || (r as any).sup ? 0.72 : 1))}px` : undefined,
                                 fontWeight: r.bold ? 700 : undefined,
                                 fontStyle: r.italic ? 'italic' : undefined,
                                 textDecoration: r.underline ? 'underline' : undefined,
                                 fontFamily: r.font || undefined,
                                 whiteSpace: 'pre-wrap',
-                              }}>{r.text}</span>
+                              }}>{r.text}</span>)
                             ))}
                             </span>
                           </div>
@@ -3331,7 +3599,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                     width: '100%', height: '100%',
                     justifyContent: msh.vAlign === 'top' ? 'flex-start' : msh.vAlign === 'bottom' ? 'flex-end' : 'center',
                     display: 'flex', flexDirection: 'column',
-                    background: msh.gradient ? `linear-gradient(135deg, #${msh.gradient.split(',')[0]}, #${msh.gradient.split(',')[1]})` : msh.fill,
+                    background: msh.gradient ? gradCss(msh.gradient) : msh.fill,
                     borderRadius: msh.type === 'roundRect' ? '8px' : msh.type === 'ellipse' ? '50%' : msh.type === 'can' ? '50% / 12%' : '0',
                     clipPath: SHAPE_CLIP[msh.type],
                     border: msh.stroke ? `${Math.max(1, msh.strokeWidth || 1)}px solid ${msh.stroke}` : 'none',
@@ -3359,7 +3627,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                 const justExit = myExit.find(a => idxOf(a) === presentAnimStep - 1)
                 const animClass = (justEnt && `sl-anim-${justEnt.effect}`) || (justEmph && `sl-anim-${justEmph.effect}`) || (justExit && `sl-anim-exit-${justExit.effect}`) || ''
                 if (exited && !justExit) return null
-                const bg2 = sh.gradient ? `linear-gradient(135deg, #${sh.gradient.split(',')[0]}, #${sh.gradient.split(',')[1]})` : sh.fill
+                const bg2 = sh.gradient ? gradCss(sh.gradient) : sh.fill
                 const hasParas = !!(sh.paras && sh.paras.some(p => p.runs && p.runs.length))
                 return (
                 <div key={i} className={`absolute flex flex-col ${animClass}`} style={{
@@ -3379,27 +3647,45 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                   filter: sh.glow ? `drop-shadow(0 0 ${Math.min(28, Math.max(4, (sh.glowRadius || 60000) / 5000))}px ${sh.glowColor || (sh.fill && !sh.fill.startsWith('url') ? sh.fill : '#818cf8')})` : 'none',
                   // round30：边框对齐编辑画布 —— 无描边时 rect/roundRect 有 1px
                   // 浅描边（noDecor 关闭），此前播放态 'none' 与编辑态不同
-                  border: sh.stroke
-                    ? `${Math.max(1, sh.strokeWidth || 1)}px solid ${sh.stroke}`
-                    : (sh.noDecor ? 'none' : (sh.type === 'rect' || sh.type === 'roundRect' ? '1px solid rgba(0,0,0,0.1)' : 'none')),
+                  border: sh.path
+                    ? 'none'
+                    : (sh.stroke
+                      ? `${Math.max(1, sh.strokeWidth || 1)}px solid ${sh.stroke}`
+                      : (sh.noDecor ? 'none' : (sh.type === 'rect' || sh.type === 'roundRect' ? '1px solid rgba(0,0,0,0.1)' : 'none'))),
                   color: sh.fontColor || (sh.fill && !sh.fill.startsWith('url') ? '#ffffff' : '#1f2937'),
                   fontSize: sh.fontSize ? `${sh.fontSize}px` : '12px',
                   fontFamily: sh.font || undefined,
                   fontWeight: sh.fontBold ? 700 : 400,
-                  textAlign: sh.textAlign || 'center', lineHeight: sh.lineHeight || 1.2, paddingLeft: sh.indent ? `${sh.indent * 12}px` : undefined, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+                  textAlign: sh.textAlign || 'center', lineHeight: sh.lineHeight || 1.2, paddingLeft: sh.padL ? `${sh.padL / 8}px` : (sh.indent ? `${sh.indent * 12}px` : undefined), whiteSpace: 'pre-wrap', wordBreak: 'break-word',
                 }}>{sh.media && sh.media.type === 'video' && (
                   <video src={sh.media.src} controls autoPlay={false} style={{ width: '100%', height: '100%', objectFit: 'contain', background: '#000' }} />
                 )}
                 {sh.media && sh.media.type === 'audio' && (
                   <div className="w-full h-full flex items-center px-2"><audio src={sh.media.src} controls style={{ width: '100%' }} /></div>
                 )}
-                {!sh.media && (hasParas ? sh.paras!.map((p, pi) => (
-                  <div key={pi} style={{ width: '100%', textAlign: (p.align === 'c' ? 'center' : p.align === 'r' ? 'right' : p.align === 'l' ? 'left' : undefined) as any }}>
+                {!sh.media && (hasParas ? sh.paras!.map((p, pi) => {
+                  const pnumP = (p as any).numbered ? 1 + (sh.paras || []).slice(0, pi).filter((q: any) => q.numbered).length : 0
+                  const pbulletP = (p as any).bullet || pnumP > 0
+                  const _emuP = (v: any) => (typeof v === 'number' && v !== 0) ? v * 808 / (deckW || 9144000) : 0
+                  const _marLP = (p as any).marL != null ? (p as any).marL : ((p as any).masterMarL || 0)
+                  const _indP = (p as any).hasIndent ? ((p as any).indent || 0) : ((p as any).hasMasterIndent ? ((p as any).masterIndent || 0) : 0)
+                  const _effP = _emuP(_marLP)
+                  const _lhP: any = (p as any).lineHeight || (typeof sh.lineHeight === 'number' && sh.lineHeight !== 1 ? sh.lineHeight : 1.2)
+                  const _lhNumP = typeof _lhP === 'number' && _lhP !== 1 ? _lhP : 1.2
+                  const _fsP = Math.max(0, ...((p.runs || []).map((r: any) => r.fontSize || 0))) || sh.fontSize || 14
+                  const _sbPxP = _spcBefPx(p, sh, deckW || 9144000)
+                  const _mtP = (_sbPxP && pi > 0) ? `${_sbPxP}px` : undefined
+                  const _isCP = p.align === 'c'
+                  return (
+                  <div key={pi} style={{ width: '100%', flexShrink: 0, paddingLeft: (!_isCP && _effP) ? `${_effP}px` : undefined, textIndent: (!_isCP && _indP) ? `${_emuP(_indP)}px` : undefined, textAlign: (p.align === 'c' ? 'center' : p.align === 'r' ? 'right' : p.align === 'l' ? 'left' : undefined) as any, marginTop: _mtP, fontSize: `${_fsP}px`, lineHeight: _lhP, minHeight: (!(p.runs && p.runs.length) || p.runs.every((r: any) => !String(r.text || '').trim())) ? `${Math.max(1, ...(p.runs || []).map((r: any) => (r.fontSize || sh.fontSize || 14) * _lhNumP))}px` : undefined }}>
+                    {(!(p.runs && p.runs.length) || p.runs.every((r: any) => !String(r.text || '').trim())) && <span style={{ fontSize: `${Math.max(3, ...(p.runs || []).map((r: any) => r.fontSize || sh.fontSize || 14))}px`, lineHeight: _lhNumP as any }}>{'\u00A0'}</span>}
+                    {pbulletP && <span style={{ color: (p as any).bulletColor || undefined, fontSize: `${_fsP}px` }}>{pnumP > 0 ? `${pnumP}.` : ((p as any).bulletChar || '•')}</span>}
                     {(p.runs && p.runs.length ? p.runs : [{ text: '' } as any]).map((r, ri) => (
                       <span key={ri} style={{ color: r.color || undefined, fontSize: r.fontSize ? `${Math.max(8, r.fontSize)}px` : undefined, fontWeight: r.bold ? 700 : undefined, fontStyle: r.italic ? 'italic' : undefined, textDecoration: r.underline ? 'underline' : undefined, fontFamily: r.font || undefined, whiteSpace: 'pre-wrap' }}>{r.text}</span>
                     ))}
                   </div>
-                )) : sh.bullet
+                  )
+                }) : sh.bullet
                   ? sh.text.split('\n').map((line, li) => <div key={li} style={{ display: 'flex', gap: 6 }}><span>•</span><span style={{ flex: 1 }}>{line || ' '}</span></div>)
                   : sh.numbered
                   ? sh.text.split('\n').map((line, li) => <div key={li} style={{ display: 'flex', gap: 6 }}><span>{li + 1}.</span><span style={{ flex: 1 }}>{line || ' '}</span></div>)

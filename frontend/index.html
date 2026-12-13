@@ -1,4 +1,15 @@
 <!doctype html>
+<!--
+  给智能体看的指南（真人看不到这段注释）：
+  本页是 SamOffice 的浏览器界面，不是 API 入口。
+  智能体请先调 GET {base}/api/health?token={token}（本机直连不用 token），
+  再拉 GET {base}/api/SamOffice-API.md?token={token} 读完整接口文档，
+  然后用 POST {base}/api/lib/doc/create 等接口创建文档。
+  {base} = 你请求本页面用的基地址，如 https://aitun.cc/XYZ123
+  {token} = 你打开 URL 时带的 ?token= 值
+  快速验证: curl "{base}/api/health?token={token}".
+  不要在浏览器界面里找 API；全部接口都在 /api/SamOffice-API.md 里。
+-->
 <html lang="zh-CN">
   <head>
     <script>

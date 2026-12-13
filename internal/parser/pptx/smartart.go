@@ -3,7 +3,10 @@ package pptx
 import (
 	"archive/zip"
 	"encoding/xml"
+	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/zai/samoffice/internal/core"
@@ -145,11 +148,21 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 
 	type spState struct {
 		x, y, cx, cy int64
-		geom         string
-		fill         string // 已解析 #RRGGBB
-		lnColor      string
-		lnWpt        int
-		paras        []paraDef
+		// dsp:txXfrm —— SmartArt 预渲染里文字框可以和形状框不同（饼图
+		// 多个扇区同几何、文字各在扇区中心）；有它就单独出一个文字形状，
+		// 否则文本会全部叠在同一个形状中心
+		txX, txY, txCx, txCy int64
+		sawTx                bool
+		rotation             float64
+		padL                 int64
+		// blockArc/arc 的角度参数（度）：avLst adj1/adj2
+		adj1, adj2       float64
+		sawAdj1, sawAdj2 bool
+		geom             string
+		fill             string // 已解析 #RRGGBB
+		lnColor          string
+		lnWpt            int
+		paras            []paraDef
 		// 文本采集
 		curPara *paraDef
 		curRun  *runDef
@@ -161,17 +174,23 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 
 	// rawSp 预缩放的原始形状（drawing 坐标系）
 	type rawSp struct {
-		x, y, cx, cy int64
-		geom, fill   string
-		lnColor      string
-		lnWpt        int
-		paras        []paraDef
-		text         string
-		color        string
-		sizePt       int
-		bold         bool
-		font         string
-		align        string
+		x, y, cx, cy         int64
+		txX, txY, txCx, txCy int64
+		sawTx                bool
+		rotation             float64
+		padL                 int64
+		adj1, adj2           float64
+		sawAdj1, sawAdj2     bool
+		geom, fill           string
+		lnColor              string
+		lnWpt                int
+		paras                []paraDef
+		text                 string
+		color                string
+		sizePt               int
+		bold                 bool
+		font                 string
+		align                string
 	}
 	var raws []rawSp
 
@@ -190,6 +209,8 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 	}
 
 	inSp, inLn, inSolidFill, inTxBody, inPara, inRun := false, false, false, false, false, false
+	inTxXfrm := false
+	inAvLst := false
 	// round58：solidFill 归属 —— dsp:spPr 内 = 形状填充/线色；txBody rPr 内 = 文字色。
 	// 之前无区分：时间轴文本标签的红色强调文字（rPr solidFill FF0000）被当成
 	// 形状填充 → 黑/红色块盖住文字（VLM 对比第 6/7 页）。
@@ -214,7 +235,9 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 			cur = nil
 			return
 		}
-		r := rawSp{x: cur.x, y: cur.y, cx: cur.cx, cy: cur.cy,
+		r := rawSp{x: cur.x, y: cur.y, cx: cur.cx, cy: cur.cy, padL: cur.padL, rotation: cur.rotation,
+			txX: cur.txX, txY: cur.txY, txCx: cur.txCx, txCy: cur.txCy, sawTx: cur.sawTx,
+			adj1: cur.adj1, adj2: cur.adj2, sawAdj1: cur.sawAdj1, sawAdj2: cur.sawAdj2,
 			geom: cur.geom, fill: cur.fill, lnColor: cur.lnColor, lnWpt: cur.lnWpt,
 			paras: cur.paras}
 		if len(cur.paras) > 0 {
@@ -253,21 +276,61 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 			case "ext":
 				// spTree 的 chExt / sp 的 a:ext —— 靠 inSp 区分
 				if inSp && cur != nil {
-					cur.cx, cur.cy = dgmAttrInt(t, "cx", "cy")
-					cur.sawExt = true
+					if inTxXfrm {
+						cur.txCx, cur.txCy = dgmAttrInt(t, "cx", "cy")
+					} else {
+						cur.cx, cur.cy = dgmAttrInt(t, "cx", "cy")
+						cur.sawExt = true
+					}
+				}
+			case "txXfrm":
+				if inSp && cur != nil {
+					inTxXfrm = true
 				}
 			case "off":
 				if inSp && cur != nil {
-					cur.x, cur.y = dgmAttrInt(t, "x", "y")
-					cur.sawOff = true
+					if inTxXfrm {
+						cur.txX, cur.txY = dgmAttrInt(t, "x", "y")
+						cur.sawTx = true
+					} else {
+						cur.x, cur.y = dgmAttrInt(t, "x", "y")
+						cur.sawOff = true
+					}
 				}
 
+			case "xfrm":
+				if inSp && cur != nil {
+					if rv := dgmAttrVal(t, "rot"); rv != "" {
+						if deg, e := strconv.ParseFloat(rv, 64); e == nil && deg != 0 {
+							cur.rotation = deg / 60000
+						}
+					}
+				}
 			case "sp":
 				cur = &spState{}
 				inSp = true
 			case "prstGeom":
 				if inSp && cur != nil {
 					cur.geom = dgmAttrVal(t, "prst")
+				}
+			case "avLst":
+				inAvLst = true
+			case "gd":
+				// blockArc/arc 的角度（fmla="val 18900000" → 315°）
+				if inAvLst && cur != nil {
+					name := dgmAttrVal(t, "name")
+					if name == "adj1" || name == "adj2" {
+						f := strings.Fields(dgmAttrVal(t, "fmla"))
+						if len(f) == 2 && f[0] == "val" {
+							if v, e := strconv.ParseFloat(f[1], 64); e == nil {
+								if name == "adj1" {
+									cur.adj1, cur.sawAdj1 = v/60000, true
+								} else {
+									cur.adj2, cur.sawAdj2 = v/60000, true
+								}
+							}
+						}
+					}
 				}
 			case "spPr":
 				inSpPr = true
@@ -290,6 +353,11 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 					if cur != nil {
 						cur.lnWpt = int(dgmAttrInt1(t, "w") / 12700)
 					}
+				}
+			case "bodyPr":
+				// 左内边距：让文字让开左侧圆圈
+				if inSp && cur != nil {
+					cur.padL = dgmAttrInt1(t, "lIns")
 				}
 			case "txBody":
 				inTxBody = true
@@ -322,6 +390,10 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 			}
 		case xml.EndElement:
 			switch t.Name.Local {
+			case "avLst":
+				inAvLst = false
+			case "txXfrm":
+				inTxXfrm = false
 			case "spPr":
 				inSpPr = false
 			case "rPr", "endParaRPr", "defRPr":
@@ -405,18 +477,86 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 			maxY = r.y + r.cy
 		}
 	}
+	// 包围盒只按"内容形状"（有文字或填充）算：装饰弧线（blockArc 等）
+	// 常常远大于 frame（本例 x=-5.86M），把它们算进去会把节点整体
+	// 挤到右半边并缩小。
+	{
+		var cMinX, cMinY, cMaxX, cMaxY int64
+		found := false
+		for _, r := range raws {
+			if len(r.paras) == 0 && r.fill == "" {
+				continue
+			}
+			if !found {
+				cMinX, cMinY, cMaxX, cMaxY = r.x, r.y, r.x+r.cx, r.y+r.cy
+				found = true
+				continue
+			}
+			if r.x < cMinX {
+				cMinX = r.x
+			}
+			if r.y < cMinY {
+				cMinY = r.y
+			}
+			if r.x+r.cx > cMaxX {
+				cMaxX = r.x + r.cx
+			}
+			if r.y+r.cy > cMaxY {
+				cMaxY = r.y + r.cy
+			}
+		}
+		if found {
+			minX, minY, maxX, maxY = cMinX, cMinY, cMaxX, cMaxY
+		}
+	}
 	bw, bh := maxX-minX, maxY-minY
 	if bw <= 0 || bh <= 0 {
 		return nil
 	}
-	// 等比缩放（取小方向），frame 内居中
-	scale := float64(frameCx) / float64(bw)
-	if s2 := float64(frameCy) / float64(bh); s2 < scale {
-		scale = s2
+	// drawing 的坐标本身就是 frame 坐标系（PowerPoint 缓存就是按 frame 算的），
+	// 内容在 frame 内时按 1:1 放置、不拉伸也不居中；只有内容明显超出
+	// frame（旧版某些 deck 大 7%）才等比缩到 frame 并对齐左上。
+	scale := 1.0
+	fits := bw <= frameCx*105/100 && bh <= frameCy*105/100
+	if !fits {
+		scale = float64(frameCx) / float64(bw)
+		if s2 := float64(frameCy) / float64(bh); s2 < scale {
+			scale = s2
+		}
 	}
-	offX := frameX + int64(float64(frameCx)-float64(bw)*scale)/2
-	offY := frameY + int64(float64(frameCy)-float64(bh)*scale)/2
+	offX, offY := frameX, frameY
+	if fits {
+		// drawing 缓存坐标就是 frame 内的绝对坐标：直接帧原点 + r.x，
+		// 不能再减内容包围盒最小值（否则整组图形向左/上偏移）
+		minX, minY = 0, 0
+	} else {
+		offX = frameX + int64(float64(frameCx)-float64(bw)*scale)/2
+		offY = frameY + int64(float64(frameCy)-float64(bh)*scale)/2
+	}
+	// 不支持的 prstGeom + 无填充（SmartArt 的装饰弧线 blockArc 等）：只能画成
+	// 矩形边框，比不画更差（第 2 页会多出一个大白框），直接跳过。
+	skipShape := func(r rawSp) bool {
+		if r.fill != "" || r.geom == "" || r.geom == "rect" || r.geom == "roundRect" {
+			return false
+		}
+		// 弧线（blockArc/arc）：有描边就按 SVG 弧线路径画，不跳过
+		if (r.geom == "blockArc" || r.geom == "arc") && r.lnColor != "" {
+			return false
+		}
+		switch r.geom {
+		case "ellipse", "triangle", "diamond", "hexagon", "pentagon", "star5", "cloud",
+			"parallelogram", "trapezoid", "can", "chevron", "lightningBolt",
+			"rightArrow", "leftArrow", "upArrow", "downArrow", "leftRightArrow", "upDownArrow",
+			"line", "straightConnector1", "flowChartDocument", "flowChartDelay", "flowChartMerge":
+			return false
+		}
+		return true
+	}
+	var textOut []shapeDef
 	for _, r := range raws {
+		if skipShape(r) {
+			continue
+		}
 		sd := shapeDef{
 			Kind:      "rect",
 			X:         offX + int64(float64(r.x-minX)*scale),
@@ -435,6 +575,8 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 			Font:      r.font,
 			Align:     r.align,
 			Vanchor:   "ctr", // SmartArt 节点文本默认垂直居中
+			PadL:      r.padL,
+			Rotation:  r.rotation,
 		}
 		if sd.Cx < 1 {
 			sd.Cx = 1
@@ -442,9 +584,89 @@ func parseDiagramDrawing(r io.Reader, theme themeScheme, frameX, frameY, frameCx
 		if sd.Cy < 1 {
 			sd.Cy = 1
 		}
+		// 弧线：换算成局部坐标系的 SVG 弧线路径（描边宽也用局部单位）
+		if (r.geom == "blockArc" || r.geom == "arc") && r.lnColor != "" {
+			sd.Path, sd.PathW, sd.PathH = arcPathD(r.geom, r.adj1, r.adj2, r.sawAdj1, r.sawAdj2, r.cx, r.cy)
+			sd.PathStroke = int64(r.lnWpt) * 12700
+			sd.FillNone = true
+		}
+		if r.sawTx && r.txCx > 0 && r.txCy > 0 {
+			// 文字在独立框（饼图扇区）：形状只出填充，文字另出一个形状，
+			// 否则多个同几何扇区的文字全叠在圆心
+			tx := sd
+			tx.X = offX + int64(float64(r.txX-minX)*scale)
+			tx.Y = offY + int64(float64(r.txY-minY)*scale)
+			tx.Cx = int64(float64(r.txCx) * scale)
+			tx.Cy = int64(float64(r.txCy) * scale)
+			tx.Geom = "rect"
+			tx.Fill = ""
+			tx.Gradient = ""
+			tx.FillNone = true
+			tx.LineColor = ""
+			tx.LineWpt = 0
+			tx.Path, tx.PathW, tx.PathH, tx.PathStroke = "", 0, 0, 0
+			// 文字保留左内边距（lIns）：否则文字压到左侧圆圈上，
+			// 白字涨在白色圆圈里看不见（第 2 页"第一章"）
+			tx.PadL = r.padL
+			tx.Rotation = 0
+			if tx.Cx < 1 {
+				tx.Cx = 1
+			}
+			if tx.Cy < 1 {
+				tx.Cy = 1
+			}
+			sd.Text, sd.Paras, sd.Color = "", nil, ""
+			out = append(out, sd)
+			// 文字层统一排在后面：多个同几何扇区的填充不能盖住文字
+			textOut = append(textOut, tx)
+			continue
+		}
 		out = append(out, sd)
 	}
+	out = append(out, textOut...)
 	return out
+}
+
+// arcPathD 把 blockArc/arc 预设几何换算成局部坐标（cx×cy）的 SVG 弧线路径。
+// DrawingML 角度单位 1/60000 度，0° 在 3 点方向、顺时针为正；SVG 同向。
+func arcPathD(geom string, adj1, adj2 float64, sawAdj1, sawAdj2 bool, cx, cy int64) (string, int64, int64) {
+	if cx <= 0 || cy <= 0 {
+		return "", 0, 0
+	}
+	a1, a2 := adj1, adj2
+	if !sawAdj1 || !sawAdj2 {
+		// 默认：blockArc 180°→0°，arc 270°→0°
+		if !sawAdj1 {
+			if geom == "arc" {
+				a1 = 270
+			} else {
+				a1 = 180
+			}
+		}
+		if !sawAdj2 {
+			a2 = 0
+		}
+	}
+	d := a2 - a1
+	for d < 0 {
+		d += 360
+	}
+	if d == 0 {
+		d = 360
+	}
+	rx, ry := float64(cx)/2, float64(cy)/2
+	cl, ct := rx, ry // 椭圆圆心（局部坐标）
+	pt := func(deg float64) (float64, float64) {
+		rad := deg * math.Pi / 180
+		return cl + rx*math.Cos(rad), ct + ry*math.Sin(rad)
+	}
+	x1, y1 := pt(a1)
+	x2, y2 := pt(a2)
+	large := 0
+	if d > 180 {
+		large = 1
+	}
+	return fmt.Sprintf("M %.2f %.2f A %.2f %.2f 0 %d 1 %.2f %.2f", x1, y1, rx, ry, large, x2, y2), cx, cy
 }
 
 // attrVal 取指定属性

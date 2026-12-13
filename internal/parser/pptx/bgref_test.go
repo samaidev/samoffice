@@ -49,7 +49,7 @@ func makeBgRefZip(t *testing.T) map[string]*zip.File {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	files := map[string]string{
-		"ppt/theme/theme1.xml":               themeWithBgFill,
+		"ppt/theme/theme1.xml":              themeWithBgFill,
 		"ppt/slideMasters/slideMaster1.xml": masterWithBgRef,
 	}
 	for name, content := range files {

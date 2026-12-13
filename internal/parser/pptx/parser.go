@@ -59,43 +59,71 @@ type runDef struct {
 	Underline bool   `json:"underline,omitempty"`
 	Font      string `json:"font,omitempty"` // 字体族（latin）
 	// round73：删除线 + 字符间距（选定文字格式）
-	Strike bool `json:"strike,omitempty"`
-	Spc    int  `json:"spc,omitempty"` // pt×100
+	Strike bool   `json:"strike,omitempty"`
+	Spc    int    `json:"spc,omitempty"`  // pt×100
+	Sub    bool   `json:"sub,omitempty"`  // OMML 下标（sSub/sub）
+	Sup    bool   `json:"sup,omitempty"`  // OMML 上标（sSup/sup）
+	Math   string `json:"math,omitempty"` // round80：Word 公式引擎的 LaTeX（OMML→LaTeX，前端 KaTeX 渲染）
 }
 
 // paraDef 单个段落：对齐 + 多 run
 type paraDef struct {
-	Align       string   `json:"align,omitempty"`       // l|c|r
-	Bullet      bool     `json:"bullet,omitempty"`      // round58：段落级项目符号（继承母版样式）
-	BulletChar  string   `json:"bulletChar,omitempty"`  // round58：项目符号字符（默认 •）
-	BulletColor string   `json:"bulletColor,omitempty"` // round58：项目符号颜色
-	Numbered    bool     `json:"numbered,omitempty"`    // round58：段落编号（a:buAutoNum）
-	Runs        []runDef `json:"runs"`
+	Align           string  `json:"align,omitempty"`        // l|c|r
+	Bullet          bool    `json:"bullet,omitempty"`       // round58：段落级项目符号（继承母版样式）
+	BulletChar      string  `json:"bulletChar,omitempty"`   // round58：项目符号字符（默认 •）
+	BulletColor     string  `json:"bulletColor,omitempty"`  // round58：项目符号颜色
+	Numbered        bool    `json:"numbered,omitempty"`     // round58：段落编号（a:buAutoNum）
+	MarL            int64   `json:"marL,omitempty"`         // 段落左缩进（pPr/@marL 或按 @lvl 推出的 457200*lvl）
+	Indent          int64   `json:"indent,omitempty"`       // 首行缩进（pPr/@indent，负值 = 悬挂缩进，符号位在 bullet 处）
+	HasIndent       bool    `json:"hasIndent,omitempty"`    // pPr 显式写了 indent（0 也算，需与未写区分）
+	MasterMarL      int64   `json:"masterMarL,omitempty"`   // 母版 bodyStyle lvl1 的 marL（段落未写 marL 时继承）
+	MasterIndent    int64   `json:"masterIndent,omitempty"` // 母版 bodyStyle lvl1 的 indent
+	HasMasterIndent bool    `json:"hasMasterIndent,omitempty"`
+	LineHeight      float64 `json:"lineHeight,omitempty"` // 段落行距倍数（a:lnSpc spcPct/100000）
+	// 段前距：显式 spcBef 优先，缺省按母版 bodyStyle lvl1 继承。
+	// Pct 为百分比（spcPct/100000，如 0.2），Pt 为点数（spcPts/100）；二选一有值。
+	SpaceBeforePct  float64  `json:"spaceBeforePct,omitempty"`
+	SpaceBeforePt   float64  `json:"spaceBeforePt,omitempty"`
+	HasSpaceBefore  bool     `json:"hasSpaceBefore,omitempty"`
+	MasterSpcBefPct float64  `json:"masterSpcBefPct,omitempty"` // 母版段前距百分比（spcPct/100000；未显式 spcBef 时继承）
+	MasterSpcBefPt  float64  `json:"masterSpcBefPt,omitempty"`  // 母版段前距点数（spcPts/100；pct 与 pt 同时给时前端优先 pt）
+	Runs            []runDef `json:"runs"`
 }
 
 // shapeDef 描述单个形状（文本/矩形/图片），几何单位均为 EMU
 type shapeDef struct {
-	Kind       string    `json:"kind"` // text | rect | pic
-	X          int64     `json:"x"`
-	Y          int64     `json:"y"`
-	Cx         int64     `json:"cx"`
-	Cy         int64     `json:"cy"`
-	Fill       string    `json:"fill,omitempty"`   // 填充色 #RRGGBB
-	Text       string    `json:"text,omitempty"`   // 兼容字段：全部段落文字（\n 分隔）
-	Color      string    `json:"color,omitempty"`  // 兼容字段：首个 run 颜色
-	SizePt     int       `json:"sizePt,omitempty"` // 兼容字段：首个 run 字号
-	Bold       bool      `json:"bold,omitempty"`   // 兼容字段：首个 run 加粗
-	Italic     bool      `json:"italic,omitempty"` // 兼容字段：首个 run 斜体
-	Underline  bool      `json:"underline,omitempty"`
-	Font       string    `json:"font,omitempty"`       // 兼容字段：首个 run 字体
-	Align      string    `json:"align,omitempty"`      // 兼容字段：首段对齐 l|c|r
-	Vanchor    string    `json:"vanchor,omitempty"`    // t|ctr|b
-	Geom       string    `json:"geom,omitempty"`       // prstGeom 预设几何（rect/ellipse/roundRect/...）
-	Ph         string    `json:"ph,omitempty"`         // 占位符类型（title/ctrTitle/subTitle/body/...）
-	PhIdx      string    `json:"phIdx,omitempty"`      // round58：idx-only 占位符（无 type）—— 装饰层过滤用
-	LineColor  string    `json:"lineColor,omitempty"`  // 边框色（a:ln solidFill）
-	LineWpt    int       `json:"lineWpt,omitempty"`    // 边框宽（磅）
-	Gradient   string    `json:"gradient,omitempty"`   // 渐变 "RRGGBB,RRGGBB"（无 #，取前两个停止色）
+	Kind      string `json:"kind"` // text | rect | pic
+	X         int64  `json:"x"`
+	Y         int64  `json:"y"`
+	Cx        int64  `json:"cx"`
+	Cy        int64  `json:"cy"`
+	Fill      string `json:"fill,omitempty"`   // 填充色 #RRGGBB
+	Text      string `json:"text,omitempty"`   // 兼容字段：全部段落文字（\n 分隔）
+	Color     string `json:"color,omitempty"`  // 兼容字段：首个 run 颜色
+	SizePt    int    `json:"sizePt,omitempty"` // 兼容字段：首个 run 字号
+	Bold      bool   `json:"bold,omitempty"`   // 兼容字段：首个 run 加粗
+	Italic    bool   `json:"italic,omitempty"` // 兼容字段：首个 run 斜体
+	Underline bool   `json:"underline,omitempty"`
+	Font      string `json:"font,omitempty"`      // 兼容字段：首个 run 字体
+	Align     string `json:"align,omitempty"`     // 兼容字段：首段对齐 l|c|r
+	Vanchor   string `json:"vanchor,omitempty"`   // t|ctr|b
+	Geom      string `json:"geom,omitempty"`      // prstGeom 预设几何（rect/ellipse/roundRect/...）
+	Ph        string `json:"ph,omitempty"`        // 占位符类型（title/ctrTitle/subTitle/body/...）
+	PhIdx     string `json:"phIdx,omitempty"`     // round58：idx-only 占位符（无 type）—— 装饰层过滤用
+	LineColor string `json:"lineColor,omitempty"` // 边框色（a:ln solidFill）
+	LineWpt   int    `json:"lineWpt,omitempty"`   // 边框宽（磅）
+	Gradient  string `json:"gradient,omitempty"`  // 渐变 "RRGGBB,RRGGBB"（无 #，取前两个停止色）
+	FillAlpha int    `json:"fillAlpha,omitempty"` // 填充不透明度百分比（0=不透明，<100 来自 a:alpha）
+	FillNone  bool   `json:"fillNone,omitempty"`  // 显式无填充（a:alpha=0 或 a:noFill）
+	LineNone  bool   `json:"lineNone,omitempty"`  // 显式无描边（a:ln/a:noFill）
+	Path      string `json:"path,omitempty"`      // custGeom 自由曲线（SVG d，坐标基于 PathW×PathH）
+	PathW     int64  `json:"pathW,omitempty"`
+	PathH     int64  `json:"pathH,omitempty"`
+	// PathStroke 路径描边宽（局部坐标单位，与 PathW 同尺度；0=用 LineWpt）
+	PathStroke int64     `json:"pathStroke,omitempty"`
+	PadL       int64     `json:"padL,omitempty"`       // 文字左内边距（a:bodyPr/@lIns，EMU）
+	GradAlpha  string    `json:"gradAlpha,omitempty"`  // 渐变停止点不透明度 "a1,a2"（百分比）
+	LineAlpha  int       `json:"lineAlpha,omitempty"`  // 描边不透明度百分比（0=不透明）
 	Shadow     bool      `json:"shadow,omitempty"`     // 外阴影（a:outerShdw）
 	Glow       bool      `json:"glow,omitempty"`       // 发光（a:glow）
 	GlowColor  string    `json:"glowColor,omitempty"`  // 发光色 #RRGGBB
@@ -146,6 +174,15 @@ type masterExtras struct {
 	// buNone 时继承（装备工业 PPT 正文橙色圆点来自 bodyStyle lvl1pPr）
 	bullets map[string]masterBulletDef
 	aligns  map[string]string
+	// 母版 bodyStyle lvl1 的 marL/indent（段落未写时继承；第 37 页正文
+	// 悬挂缩进 342900/-274320 来自这里，之前整段丢失）
+	bodyMarL      int64
+	bodyIndent    int64
+	bodyHasIndent bool
+	// 母版 bodyStyle lvl1 的段前距（spcPct=20000 即 20%）：百分比在 bodySpcBefPct，
+	// 点数在 bodySpcBefPt；都只在 lvl1pPr 的 spcBef 子元素出现时记录。
+	bodySpcBefPct float64
+	bodySpcBefPt  float64
 }
 
 // masterBulletDef 母版样式级项目符号定义
@@ -264,6 +301,7 @@ func parsePlaceholderVanchors(files map[string]*zip.File, path string) map[strin
 	dec.Strict = false
 	var inSp bool
 	var phType, phIdx, anc string
+	var sawBodyPr bool
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -275,6 +313,7 @@ func parsePlaceholderVanchors(files map[string]*zip.File, path string) map[strin
 			case "sp":
 				inSp = true
 				phType, phIdx, anc = "", "", ""
+				sawBodyPr = false
 			case "ph":
 				if inSp {
 					phType = attrVal(t, "type")
@@ -283,6 +322,7 @@ func parsePlaceholderVanchors(files map[string]*zip.File, path string) map[strin
 			case "bodyPr":
 				// 自闭合或带子元素均适用：anchor 属性在 StartElement 上
 				if inSp {
+					sawBodyPr = true
 					if a := attrVal(t, "anchor"); a != "" {
 						anc = mapVanchor(a)
 					}
@@ -291,6 +331,13 @@ func parsePlaceholderVanchors(files map[string]*zip.File, path string) map[strin
 		case xml.EndElement:
 			switch t.Name.Local {
 			case "sp":
+				// 版式占位符只要带 bodyPr（哪怕没有 anchor 属性），LO 就按
+				// 缺省 anchor=t 处理，不再继承母版的 anchor=b —— 第 47 页
+				// 标题框即此（layout2 的 title 是空 <a:bodyPr/>，母版却是
+				// anchor="b"）。没有 bodyPr 的占位符仍可继承母版。
+				if inSp && anc == "" && sawBodyPr {
+					anc = "t"
+				}
 				if inSp && anc != "" && (phType != "" || phIdx != "") {
 					if phType != "" {
 						out["t:"+phType] = anc
@@ -403,6 +450,8 @@ func findThemePath(files map[string]*zip.File) string {
 // parseTheme 解析 theme1.xml 的 clrScheme
 func parseTheme(files map[string]*zip.File) themeScheme {
 	scheme := themeScheme{}
+	// 主题的 fmtScheme/fillStyleLst（p:style/fillRef idx 引用的填充样式）
+	parseThemeFillStyles(files, scheme)
 	tp := findThemePath(files)
 	if tp == "" {
 		return scheme
@@ -475,6 +524,143 @@ func parseTheme(files map[string]*zip.File) themeScheme {
 	return scheme
 }
 
+// parseThemeFillStyles 解析主题 fmtScheme/fillStyleLst 的渐变项。
+// 形状的 <p:style><a:fillRef idx="N"> 引用这里：idx=1 是实填，idx>=2 常是渐变
+// （第 1 页标题绿带 = idx=3 的 phClr → phClr 加深垂直渐变）。
+// 结果写进 themeScheme 的保留键 "@fsN"："ang;pos:shade:tint:lumMod:lumOff;…"
+func parseThemeFillStyles(files map[string]*zip.File, scheme themeScheme) {
+	tp := findThemePath(files)
+	if tp == "" {
+		return
+	}
+	f, ok := files[tp]
+	if !ok {
+		return
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return
+	}
+	defer rc.Close()
+	dec := xml.NewDecoder(rc)
+	dec.Strict = false
+	var ang, curPos int
+	var cur [4]int // shade/tint/lumMod/lumOff
+	var stops []string
+	idx := 0
+	inLst, inGs, curGrad := false, false, false
+	depth := 0
+	flushSign := func() {
+		if curGrad && len(stops) >= 2 && idx > 0 {
+			scheme["@fs"+strconv.Itoa(idx)] = strconv.Itoa(ang) + ";" + strings.Join(stops, ";")
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if !inLst {
+				if t.Name.Local == "fillStyleLst" {
+					inLst, depth, idx = true, 0, 0
+				}
+				continue
+			}
+			if depth == 0 {
+				switch t.Name.Local {
+				case "solidFill", "gradFill", "blipFill", "pattFill":
+					idx++
+					curGrad = t.Name.Local == "gradFill"
+					stops = nil
+					ang = 0
+				}
+			}
+			depth++
+			switch t.Name.Local {
+			case "lin":
+				if curGrad {
+					if v := attrVal(t, "ang"); v != "" {
+						ang, _ = strconv.Atoi(v)
+					}
+				}
+			case "gs":
+				if curGrad {
+					inGs = true
+					cur = [4]int{}
+					curPos, _ = strconv.Atoi(attrVal(t, "pos"))
+				}
+			case "shade", "tint", "lumMod", "lumOff":
+				if inGs {
+					v, _ := strconv.Atoi(attrVal(t, "val"))
+					switch t.Name.Local {
+					case "shade":
+						cur[0] = v
+					case "tint":
+						cur[1] = v
+					case "lumMod":
+						cur[2] = v
+					case "lumOff":
+						cur[3] = v
+					}
+				}
+			}
+		case xml.EndElement:
+			if !inLst {
+				continue
+			}
+			// fillStyleLst 结束即停止（后面 lineStyleLst/effectStyleLst 不算）
+			if t.Name.Local == "fillStyleLst" {
+				flushSign()
+				inLst = false
+				continue
+			}
+			depth--
+			if t.Name.Local == "gs" && inGs {
+				stops = append(stops, fmt.Sprintf("%d:%d:%d:%d:%d", curPos, cur[0], cur[1], cur[2], cur[3]))
+				inGs = false
+			}
+		}
+	}
+	flushSign()
+}
+
+// themeStyleGradient 把 fillRef idx 解析成渐变 "C1,C2,角度"（无 #）。
+// base 是 fillRef 里的颜色（phClr）；idx 无渐变样式时返回 false。
+func themeStyleGradient(scheme themeScheme, idx int, base string) (string, bool) {
+	enc, ok := scheme["@fs"+strconv.Itoa(idx)]
+	if !ok {
+		return "", false
+	}
+	parts := strings.Split(enc, ";")
+	if len(parts) < 3 {
+		return "", false
+	}
+	ang, _ := strconv.Atoi(parts[0])
+	base = strings.TrimPrefix(base, "#")
+	pick := func(spec string) string {
+		f := strings.Split(spec, ":")
+		if len(f) < 5 {
+			return base
+		}
+		var v [4]float64
+		for i := 0; i < 4; i++ {
+			n, _ := strconv.Atoi(f[i+1])
+			v[i] = float64(n) / 100000
+		}
+		if v[0] == 0 && v[1] == 0 && v[2] == 0 && v[3] == 0 {
+			return base
+		}
+		return applyColorTransforms(base, v[2], v[3], v[0], v[1])
+	}
+	c1 := pick(parts[1])
+	c2 := pick(parts[2])
+	// a:lin ang 是顺时针角度（60000/度，0 = 从左到右）；CSS 角度 0 = 从下到上
+	css := (ang/60000 + 90) % 360
+	return fmt.Sprintf("%s,%s,%d", c1, c2, css), true
+}
+
 // parseMasterExtras 解析母版的 clrMap 与 txStyles（title/body/other 的 lvl1 默认样式）
 func parseMasterExtras(files map[string]*zip.File, masterPath string, theme themeScheme) *masterExtras {
 	me := &masterExtras{clrMap: defaultClrMap(), txStyles: map[string]runDef{},
@@ -499,6 +685,7 @@ func parseMasterExtras(files map[string]*zip.File, masterPath string, theme them
 	curBul := masterBulletDef{}
 	inBuClr := false
 	buClrPending := ""
+	inSpcBef := false
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -520,6 +707,34 @@ func parseMasterExtras(files map[string]*zip.File, masterPath string, theme them
 			case "lvl1pPr":
 				if curStyle != "" {
 					inLvl1 = true
+					// bodyStyle lvl1 的 marL/indent（第 37 页正文悬挂缩进）
+					if curStyle == "body" {
+						for _, a := range t.Attr {
+							switch a.Name.Local {
+							case "marL":
+								me.bodyMarL = atoi64(a.Value)
+							case "indent":
+								me.bodyIndent = atoi64signed(a.Value)
+								me.bodyHasIndent = true
+							}
+						}
+					}
+				}
+			case "spcBef":
+				if inLvl1 && curStyle == "body" {
+					inSpcBef = true
+				}
+			case "spcPct":
+				if inSpcBef && curStyle == "body" {
+					if v := atoi64(attrVal(t, "val")); v > 0 {
+						me.bodySpcBefPct = float64(v) / 100000
+					}
+				}
+			case "spcPts":
+				if inSpcBef && curStyle == "body" {
+					if v := atoi64(attrVal(t, "val")); v > 0 {
+						me.bodySpcBefPt = float64(v) / 100
+					}
 				}
 			case "defRPr":
 				if inLvl1 {
@@ -683,6 +898,43 @@ func parseBgColor(files map[string]*zip.File, path string, theme themeScheme, cl
 	}
 }
 
+// 自由曲线（custGeom）状态：path 元素内的 moveTo/lnTo/cubicBezTo/close 拼成 SVG d。
+type custPathState struct {
+	depth  int
+	d      strings.Builder
+	w, h   int64
+	onPath bool
+}
+
+// layoutShowMasterSp 读取版式根元素的 showMasterSp（缺省 true）。
+func layoutShowMasterSp(files map[string]*zip.File, path string) bool {
+	f, ok := files[path]
+	if !ok {
+		return true
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return true
+	}
+	defer rc.Close()
+	dec := xml.NewDecoder(rc)
+	dec.Strict = false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			for _, a := range se.Attr {
+				if a.Name.Local == "showMasterSp" {
+					return a.Value != "0" && a.Value != "false"
+				}
+			}
+			return true
+		}
+	}
+}
+
 // readFirstChildColor 读取当前元素的第一个颜色子元素（srgbClr/schemeClr/sysClr），
 // 直到当前元素结束。找不到返回 ""。
 func readFirstChildColor(dec *xml.Decoder, theme themeScheme, clrMap map[string]string) string {
@@ -755,8 +1007,10 @@ func resolveBgRef(files map[string]*zip.File, theme themeScheme, idx int, phClr 
 		mixed := mixHex(dark, light, t)
 		return "#" + strings.ToUpper(mixed)
 	case "grad":
-		if darkHex != "" {
-			return "#" + strings.TrimPrefix(darkHex, "#")
+		// 主题渐变的首停色多是 phClr 变体（idx=1002 为 phClr+shade），
+		// 直接返回会得到无效色 "#PH" → 背景白。
+		if c := resolvePhVariant(darkHex, base); c != "" {
+			return "#" + strings.ToUpper(strings.TrimPrefix(c, "#"))
 		}
 		return "#" + base
 	}
@@ -1145,6 +1399,154 @@ func duotoneImage(r io.Reader, files map[string]*zip.File, idx int, phClr string
 		return "", false
 	}
 	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), true
+}
+
+// tblStyleFills 表格样式各区域的填充色（#RRGGBB，空 = 该区域无填充）
+// 来源：ppt/tableStyles.xml 里对应 styleId 的 <a:tblStyle>。
+// 区域优先级（OOXML 约定）：首行/首列 > lastRow/lastCol > band1H/band1V > wholeTbl。
+type tblStyleFills struct {
+	whole, firstRow, firstCol, lastRow, lastCol, band1H, band1V string
+	// tcTxStyle 字体色（区域内文字色）：firstRow 白字 = lt1
+	firstRowTx, firstColTx string
+}
+
+// softenTblFill 把表格带色区域（wholeTbl/band1H/band1V）的 accent 色淡化到
+// PowerPoint「中度样式 2 - 强调 1」在 LO/MS 的实际渲染淡色：
+// wholeTbl(tint 20%) → 约 #EEF4E7，band1H(tint 40%) → 约 #DCEACC。
+// 直接按公式 HSL tint 得到 #C0FF05/#D0FF44 荧光绿，明显过饱和；
+// 这里对已 tint 的颜色再在 HSL 里降饱和并提亮到 LO 标定区间。
+// firstRow/firstCol 是纯 accent1，不经此函数，原样保留。
+func softenTblFill(hex string, region string) string {
+	hex = strings.TrimPrefix(hex, "#")
+	h, sc, l, ok := hexToHsl(hex)
+	if !ok {
+		return hex
+	}
+	// 保留原色相（accent 色决定色系），只按 LO 标定降饱和 + 提亮：
+	// wholeTbl（tint 20%）→ l≈0.93、饱和×0.37；band（tint 40%）→ l≈0.86、饱和×0.42。
+	switch region {
+	case "wholeTbl":
+		l = 0.93
+		sc *= 0.37
+	case "band1H", "band1V":
+		l = 0.86
+		sc *= 0.42
+	default:
+		return hex
+	}
+	_ = h
+	return strings.TrimPrefix(hslToHex(h, sc, l), "#")
+}
+
+// parseTableStyles 解析 ppt/tableStyles.xml，返回 styleId → 各区域填充色。
+// 颜色经主题 clrScheme 解析（含 tint/shade/lumMod/lumOff 变换）。
+func parseTableStyles(files map[string]*zip.File, theme themeScheme, clrMap map[string]string) map[string]tblStyleFills {
+	out := map[string]tblStyleFills{}
+	f, ok := files["ppt/tableStyles.xml"]
+	if !ok {
+		return out
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return out
+	}
+	defer rc.Close()
+	dec := xml.NewDecoder(rc)
+	dec.Strict = false
+	var curID string
+	var cur tblStyleFills
+	var region string // wholeTbl/firstRow/... 当前区域名
+	regionDepth := 0
+	var curFill string
+	var curTx string
+	inFill := false
+	for regionDepth >= 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "tblStyle":
+				curID = attrVal(t, "styleId")
+				cur = tblStyleFills{}
+			case "wholeTbl", "firstRow", "firstCol", "lastRow", "lastCol", "band1H", "band1V":
+				region = t.Name.Local
+				regionDepth = 1
+				inFill = false
+				curFill = ""
+				curTx = ""
+			case "fill":
+				if region != "" {
+					inFill = true
+				}
+			case "solidFill":
+				if inFill && region != "" && regionDepth == 2 {
+					// solidFill 的第一个颜色子元素交给 readColorElement 消费
+					// （它会读完该颜色元素）；此处不直接取色，靠下面分支
+				}
+			case "srgbClr", "schemeClr", "sysClr":
+				if region != "" && !inFill && curTx == "" {
+					// tcTxStyle 的字体色（在 fill 之前）：只记色不消费后续结构，
+					// readColorElement 会读到颜色元素结束，与 depth 约定一致
+					curTx = readColorElement(dec, t, theme, clrMap)
+					continue
+				}
+				if inFill && region != "" && curFill == "" {
+					curFill = readColorElement(dec, t, theme, clrMap)
+					// readColorElement 已消费到颜色元素结束；regionDepth 仍为 2，
+					// 不变（颜色元素本身不计深度，与 readFirstChildColor 同约定）
+					continue
+				}
+			default:
+				if region != "" {
+					regionDepth++
+				}
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "tblStyle":
+				if curID != "" {
+					out[curID] = cur
+				}
+				curID = ""
+			case "wholeTbl", "firstRow", "firstCol", "lastRow", "lastCol", "band1H", "band1V":
+				if region == t.Name.Local {
+					switch region {
+					case "wholeTbl":
+						cur.whole = "#" + softenTblFill(curFill, region)
+					case "firstRow":
+						cur.firstRow = curFill
+						cur.firstRowTx = curTx
+					case "firstCol":
+						cur.firstCol = curFill
+						cur.firstColTx = curTx
+					case "lastRow":
+						cur.lastRow = curFill
+					case "lastCol":
+						cur.lastCol = curFill
+					case "band1H":
+						cur.band1H = "#" + softenTblFill(curFill, region)
+					case "band1V":
+						cur.band1V = "#" + softenTblFill(curFill, region)
+					}
+					region = ""
+					regionDepth = 0
+					inFill = false
+					curFill = ""
+					curTx = ""
+				}
+			case "fill":
+				inFill = false
+			default:
+				if region != "" && regionDepth > 0 {
+					regionDepth--
+				}
+			}
+		}
+	}
+	return out
 }
 
 // parsePhLstStyles round58：解析版式/母版中占位符形状的 lstStyle lvl1pPr defRPr
@@ -1784,8 +2186,16 @@ func applyColorTransforms(hex string, lumMod, lumOff, shade, tint float64) strin
 // readColorElement 读取一个颜色元素（srgbClr/schemeClr/sysClr）直到其结束，
 // 解析 val 与子变换，返回 "#RRGGBB"。theme/clrMap 可为 nil。
 func readColorElement(dec *xml.Decoder, start xml.StartElement, theme themeScheme, clrMap map[string]string) string {
+	hex, _ := readColorElementA(dec, start, theme, clrMap)
+	return hex
+}
+
+// readColorElementA 同 readColorElement，额外返回不透明度百分比（a:alpha val/1000，
+// 100 = 不透明）。装饰层大量使用 10% 白（bg1 alpha=10000），不解析会把背景整片盖白。
+func readColorElementA(dec *xml.Decoder, start xml.StartElement, theme themeScheme, clrMap map[string]string) (string, int) {
 	var base string
 	var lumMod, lumOff, shade, tint float64
+	alpha := 100
 	switch start.Name.Local {
 	case "srgbClr":
 		base = strings.ToUpper(attrVal(start, "val"))
@@ -1827,19 +2237,25 @@ func readColorElement(dec *xml.Decoder, start xml.StartElement, theme themeSchem
 				if v, e := strconv.Atoi(attrVal(t, "val")); e == nil {
 					tint = float64(v) / 100000
 				}
+			case "alpha":
+				if v, e := strconv.Atoi(attrVal(t, "val")); e == nil {
+					if p := v / 1000; p < alpha {
+						alpha = p
+					}
+				}
 			}
 		case xml.EndElement:
 			depth--
 		}
 	}
 	if base == "" {
-		return ""
+		return "", alpha
 	}
 	base = strings.TrimPrefix(base, "#")
 	if lumMod > 0 || lumOff > 0 || shade > 0 || tint > 0 {
 		base = applyColorTransforms(base, lumMod, lumOff, shade, tint)
 	}
-	return "#" + strings.ToUpper(base)
+	return "#" + strings.ToUpper(base), alpha
 }
 
 // ---------- 解析入口 ----------
@@ -1987,10 +2403,14 @@ func (p *Parser) Parse(r io.Reader) (*core.Document, []core.Warning, error) {
 		layoutBg := ""
 		layoutBgImg := bgImageInfo{}
 		layoutDecor := []shapeDef{}
+		layoutShowMaster := true
 		layoutStyles := map[string]phLstStyle{}
 		layoutPh := map[string]phXfrm{}
 		layoutVanc := map[string]string{}
 		if layoutPath := relsOfType(files, relsName, "slideLayout"); layoutPath != "" {
+			// 版式可以声明 showMasterSp="0" —— 此时不显示母版形状（标题版式
+			// 常见），再叠加母版会把 10% 白色装饰叠成实白。
+			layoutShowMaster = layoutShowMasterSp(files, layoutPath)
 			layoutBg, layoutBgImg = parseBgInfo(files, layoutPath, theme, master.clrMap)
 			layoutPh = parsePlaceholderXfrms(files, layoutPath)
 			// round29：占位符垂直锚点继承（layout bodyPr anchor="b" 等 ——
@@ -2002,7 +2422,18 @@ func (p *Parser) Parse(r io.Reader) (*core.Document, []core.Warning, error) {
 			// 底层渲染；之前完全未解析，标题页的橙点装饰全丢）
 			if lf, ok := files[layoutPath]; ok {
 				if lrc, lerr := lf.Open(); lerr == nil {
-					ls := parseSlide(lrc, layoutPath, files, map[string]string{}, theme, master, map[string]phXfrm{}, map[string]phXfrm{}, map[string]string{}, map[string]string{}, map[string]phLstStyle{})
+					// 版式装饰若含图片（仅标题版式全幅背景图）必须带版式 rels，
+					// 否则图片解析为空、整页只剩母版渐变绿底。
+					layoutRels := map[string]string{}
+					if lrelName := slideRelsName(layoutPath); lrelName != relsName {
+						if lrf, rok := files[lrelName]; rok {
+							if lrrc, e := lrf.Open(); e == nil {
+								layoutRels = parseRels(lrrc)
+								lrrc.Close()
+							}
+						}
+					}
+					ls := parseSlide(lrc, layoutPath, files, layoutRels, theme, master, map[string]phXfrm{}, map[string]phXfrm{}, map[string]string{}, map[string]string{}, map[string]phLstStyle{})
 					lrc.Close()
 					for _, d := range ls.Shapes {
 						if d.Ph == "" && d.PhIdx == "" {
@@ -2047,9 +2478,11 @@ func (p *Parser) Parse(r io.Reader) (*core.Document, []core.Warning, error) {
 		}
 		// 装饰层：母版非占位符 + 版式非占位符（母版先铺，版式叠加）
 		decor := make([]shapeDef, 0, len(masterShapes)+len(layoutDecor))
-		for _, d := range masterShapes {
-			if d.Ph == "" && d.PhIdx == "" {
-				decor = append(decor, d)
+		if layoutShowMaster {
+			for _, d := range masterShapes {
+				if d.Ph == "" && d.PhIdx == "" {
+					decor = append(decor, d)
+				}
 			}
 		}
 		decor = append(decor, layoutDecor...)
@@ -2281,14 +2714,20 @@ func parseRels(r io.Reader) map[string]string {
 
 // slideParseCtx 单张幻灯片的解析上下文
 type slideParseCtx struct {
+	files    map[string]*zip.File // 表格样式解析用（ppt/tableStyles.xml）
 	theme    themeScheme
 	clrMap   map[string]string
 	txStyles map[string]runDef
 	layoutPh map[string]phXfrm // 版式占位符几何
 	masterPh map[string]phXfrm // 母版占位符几何
 	// round58：母版样式级对齐/项目符号（段落继承）
-	masterAligns  map[string]string
-	masterBullets map[string]masterBulletDef
+	masterAligns    map[string]string
+	masterBullets   map[string]masterBulletDef
+	masterMarL      int64 // 母版 bodyStyle lvl1 marL
+	masterIndent    int64
+	masterHasIndent bool
+	masterSpcBefPct float64
+	masterSpcBefPt  float64
 	// round58：版式占位符 lstStyle（颜色/字号继承第 2 层 + algn/buNone）
 	layoutStyles map[string]phLstStyle
 }
@@ -2303,15 +2742,21 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 	dec.Strict = false
 
 	ctx := &slideParseCtx{
+		files:    files,
 		theme:    theme,
 		clrMap:   master.clrMap,
 		txStyles: master.txStyles,
 		layoutPh: layoutPh,
 		masterPh: masterPh,
 		// round58：母版样式级对齐/项目符号（段落继承）
-		masterAligns:  master.aligns,
-		masterBullets: master.bullets,
-		layoutStyles:  layoutStyles,
+		masterAligns:    master.aligns,
+		masterBullets:   master.bullets,
+		masterMarL:      master.bodyMarL,
+		masterIndent:    master.bodyIndent,
+		masterHasIndent: master.bodyHasIndent,
+		masterSpcBefPct: master.bodySpcBefPct,
+		masterSpcBefPt:  master.bodySpcBefPt,
+		layoutStyles:    layoutStyles,
 	}
 
 	var shapes []shapeDef
@@ -2345,24 +2790,55 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 	var bodyVanchor string
 
 	// 新增样式状态（与写入器支持的特性一一对应）
-	var inTransition bool   // p:transition 内
-	var inPPr, inLnSpc bool // 段落属性 / 行距内
-	var pPrMarL int64       // 当前段落 pPr 的 marL（用于推断缩进层级）
-	var inGs bool           // 渐变停止点 a:gs 内
-	var gsColors []string   // 当前形状渐变已收集的停止色（≤2）
-	var inGlow bool         // a:glow 内
-	var inBgBlipFill bool   // 背景图片填充内
-	var bgBlipRID string    // 背景图 rId
+	var inTransition bool             // p:transition 内
+	var inPPr, inLnSpc, inSpcBef bool // 段落属性 / 行距内 / 段前距内
+	var pPrMarL int64                 // 当前段落 pPr 的 marL（用于推断缩进层级）
+	var inGs bool                     // 渐变停止点 a:gs 内
+	var gsColors []string             // 当前形状渐变已收集的停止色（≤2）
+	var gsAlphas []int                // 与 gsColors 对应的不透明度百分比
+	// 自由曲线（custGeom）：整条 path 拼成 SVG 路径串
+	var cpD strings.Builder
+	var cpW, cpH int64
+	var cpOnPath, cpLetterPending bool
+	var cpCmd string
+	var inGlow bool       // a:glow 内
+	var inBgBlipFill bool // 背景图片填充内
+	var bgBlipRID string  // 背景图 rId
 	// 段落是否为空（无任何 run）
 	paraHasRun := false
+	// OMML 公式（m:oMath）：复用 Word 的公式引擎——收片段原文后走 ommlToLatex
+	// 变 LaTeX，前端用 KaTeX 渲染（round80）。inMath 期间 start/end 不处理结构。
+	var mathFrag strings.Builder
+	inMath := false
+	// a:tbl：单元格形状在 graphicFrame 结束时按 tblGrid/tr 生成
+	var tblCells []shapeDef
+	var tblRowH []int64
+	var tblColW []int64
+	var tblCurH int64
+	var tblCurParas []paraDef
+	var tblCellX, tblCellY int64
+	var tblRow int
+	curTbl := ""
+	var inTblTC int
+	var tblHasBlip []bool
+	var tblBlipImg []string
+	// 表格样式（tblPr/@firstRow 等 + tableStyleId → tableStyles.xml 区域填充）
+	var tblFirstRow, tblFirstCol, tblBandRow, tblBandCol, tblLastRow, tblLastCol bool
+	var tblFills tblStyleFills                  // 当前表格的样式填充（空 = 旧硬编码回退）
+	var tblCellLH float64                       // 当前单元格首段行距（spcPct；tc 内 pPr）
+	var tblStylesCache map[string]tblStyleFills // parseTableStyles 结果（懒解析一次）
+	_, _, _, _, _, _, _, _, _ = curTbl, tblCells, tblColW, tblRowH, tblCurH, tblCurParas, tblCellX, tblCellY, tblRow
+	_, _, _ = inTblTC, tblHasBlip, tblBlipImg
 	// round58：段落自身显式项目符号状态（buNone/buChar/buClr）
 	paraBuNone := false
 	paraBuChar := ""
+	paraBuFont := "" // a:buFont typeface（Wingdings 时映射）
 	paraBuClr := ""
 	buClrDepth := 0
 	// round58：p:style 引用（版式装饰形状常见 —— 椭圆 13 的橙色就是
 	// fillRef idx=1 schemeClr accent2，spPr 无任何填充）
 	var styleFill, styleLn, styleFont string
+	var styleFillIdx, styleLnIdx = -1, -1 // fillRef/lnRef idx；0 = 无填充/无线
 	var inStyle, inFillRef, inLnRef, inFontRef bool
 	// round58：normAutofit（bodyPr 内 fontScale/lnSpcReduction —— MS 自动
 	// 缩字防溢出；slide2 专利列表 fontScale=85% 我们按 100% 渲染 → 溢出截断）
@@ -2373,8 +2849,47 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 		if curPara == nil {
 			return
 		}
+		// 段首纯空格 run（第 37 页第 4 段的 4 个空格）是首行缩进手段：
+		// 浏览器 pre-wrap 会保留段内空格，但段首连续空格会被折叠成一个，
+		// 且窄于 LO 的全角停靠位。改写为全角空格 + 保留普通空格尾巴，
+		// 让首行落到 LO 的首行缩进位；续行不受影响（空格只在首行开头）。
+		if len(curPara.Runs) > 1 {
+			nLead := 0
+			for nLead < len(curPara.Runs) && strings.TrimSpace(curPara.Runs[nLead].Text) == "" && curPara.Runs[nLead].Text != "\n" {
+				nLead++
+			}
+			if nLead > 0 && nLead < len(curPara.Runs) {
+				spc := 0
+				for _, rn := range curPara.Runs[:nLead] {
+					spc += strings.Count(rn.Text, " ")
+				}
+				if spc > 0 {
+					lead := curPara.Runs[0]
+					lead.Text = strings.Repeat("\u3000", spc/4) + strings.Repeat("\u00A0", spc/4+spc%4) + strings.Repeat("\u2009", spc/4)
+					curPara.Runs = append([]runDef{lead}, curPara.Runs[nLead:]...)
+				}
+			}
+		}
+		// 段末 <a:br/> 只产生一个空行；LO 不画这一行，前端还会把它当
+		// 巨型行盒撑高（第 47 页折行重叠）→ 去掉段尾换行 run。
+		for n := len(curPara.Runs); n > 0; n-- {
+			rn := curPara.Runs[n-1]
+			// round81：公式 run 的 Text 为空但 Math 有值，不能当空白 run 裁掉
+			// （第 35 页两条回归式末尾的 u_{i,t}/ε_{i,t} 曾被整段丢失）。
+			if rn.Math != "" {
+				break
+			}
+			if rn.Text == "\n" || (strings.TrimSpace(rn.Text) == "" && len(curPara.Runs) > 1) {
+				curPara.Runs = curPara.Runs[:n-1]
+				continue
+			}
+			break
+		}
 		if !paraHasRun && len(curPara.Runs) == 0 {
-			// 空段落：保留为空行（前端渲染换行）
+			// 空段落：保留为空行（前端渲染换行），但不渲染项目符号
+			curPara.Bullet = false
+			curPara.BulletChar = ""
+			curPara.Numbered = false
 			paras = append(paras, *curPara)
 			curPara = nil
 			paraHasRun = false
@@ -2401,7 +2916,12 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 		defSize := shapeDefault.SizePt
 		defColor := shapeDefault.Color
 		defBold := shapeDefault.Bold
-		if defSize == 0 && defColor == "" {
+		// p:style > fontRef 是形状的文字默认色（封面标题 fontRef=lt1 白），
+		// 优先于版式 lstStyle / 母版 txStyles（母版 titleStyle 是 accent1）。
+		if defColor == "" && styleFont != "" {
+			defColor = styleFont
+		}
+		if defSize == 0 || defColor == "" {
 			// round58：版式占位符 lstStyle 层（标题白色 F9F9F9 / 字号覆盖）
 			// 先于母版 txStyles；idx-only 占位符按 body 语义查
 			phKey := styleKey
@@ -2435,7 +2955,7 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 					curPara.Bullet = false
 				}
 			}
-			if defSize == 0 && defColor == "" {
+			if defSize == 0 || defColor == "" {
 				if ms, ok := ctx.txStyles[styleKey]; ok {
 					if defSize == 0 {
 						defSize = ms.SizePt
@@ -2480,7 +3000,7 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				if paraBuChar != "" {
 					curPara.BulletChar = paraBuChar
 				} else {
-					curPara.BulletChar = "•"
+					curPara.BulletChar = resolveBulletChar(mb.Char, paraBuFont)
 				}
 				if paraBuClr != "" {
 					curPara.BulletColor = paraBuClr
@@ -2489,10 +3009,23 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				}
 			}
 		}
+		// 母版 bodyStyle lvl1 继承兜底：段落连 pPr 都没有时（如第 37 页）
+		// marL==0 才补（悬挂缩进 342900/-274320）。只对正文占位符。
+		if curPara.MarL == 0 && curPara.MasterMarL == 0 && ctx.masterMarL > 0 && cur != nil && (cur.Ph == "body" || curPhIdx != "") {
+			curPara.MasterMarL = ctx.masterMarL
+			curPara.MasterIndent = ctx.masterIndent
+			curPara.HasMasterIndent = ctx.masterHasIndent
+		}
+		// 母版段前距兜底：段落未作者显式 spcBef 时继承 bodyStyle lvl1（仅正文占位符）
+		if !curPara.HasSpaceBefore && (ctx.masterSpcBefPct > 0 || ctx.masterSpcBefPt > 0) && cur != nil && (cur.Ph == "body" || curPhIdx != "") {
+			curPara.MasterSpcBefPct = ctx.masterSpcBefPct
+			curPara.MasterSpcBefPt = ctx.masterSpcBefPt
+		}
 		paras = append(paras, *curPara)
 		curPara = nil
 		paraHasRun = false
 		paraBuNone, paraBuChar, paraBuClr = false, "", ""
+		paraBuFont = ""
 	}
 
 	// finalizeShape 结束当前形状：由 paras 计算兼容的扁平字段
@@ -2502,10 +3035,25 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 		}
 		// round58：p:style 引用回退 —— spPr 无显式填充/线色时用
 		// fillRef/lnRef 色（装饰形状的橙色/边框来自这里）
-		if cur.Fill == "" && styleFill != "" {
-			cur.Fill = styleFill
+		// fillRef idx=0 = 无填充（版式自由曲线常见，之前当 accent1 实填 → 大块深绿）
+		if cur.Fill == "" && !cur.FillNone {
+			if styleFillIdx == 0 {
+				cur.FillNone = true
+			} else if styleFill != "" {
+				// fillRef idx>=2 指向主题渐变样式（封面标题绿带）
+				if g, ok := themeStyleGradient(ctx.theme, styleFillIdx, styleFill); ok && cur.Gradient == "" {
+					cur.Gradient = g
+				}
+				cur.Fill = styleFill
+			}
 		}
-		if cur.LineColor == "" && styleLn != "" {
+		// noFill / alpha=0 优先：清掉之前可能已经写入的实色（否则文本框变黑块）
+		if cur.FillNone {
+			cur.Fill = ""
+			cur.Gradient = ""
+			cur.FillAlpha = 0
+		}
+		if cur.LineColor == "" && styleLn != "" && styleLnIdx != 0 && !cur.LineNone {
 			cur.LineColor = styleLn
 			if cur.LineWpt == 0 {
 				cur.LineWpt = 1
@@ -2538,6 +3086,47 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 			}
 		}
 		finalizePara()
+		// 空段落按原文保留行高（第 22 页图表后的说明段靠 8 个空段落位，
+		// 压缩后会与图表重叠）；仅去掉末尾空段，避免框外溢出噪声。
+		for len(paras) > 0 {
+			last := paras[len(paras)-1]
+			empty := true
+			for _, rn := range last.Runs {
+				if strings.TrimSpace(rn.Text) != "" {
+					empty = false
+					break
+				}
+			}
+			if !empty {
+				break
+			}
+			paras = paras[:len(paras)-1]
+		}
+		// 单段落的左缩进（a:pPr/@lvl 推出的 marL）落到形状左内距：
+		// 第 44 页「Granger 因果检验」标题 x 为负值，靠 marL 才能回到页内。
+		if len(paras) == 1 && cur.PadL == 0 && paras[0].MarL > 0 && !paras[0].Bullet {
+			cur.PadL = paras[0].MarL
+		}
+		// OOXML 默认左内边距 91440 EMU（0.1 英寸）：bodyPr 未写 lIns 时 LO/MS
+		// 仍按此值留白（第 37 页续行 x = 框左 + lIns + marL）。之前 PadL 为 0
+		// 时前端不加任何内边距，续行整体左移 91440。仅对有文字的文本形生效。
+		if cur.PadL == 0 && len(paras) > 0 {
+			hasText := false
+			for _, pa := range paras {
+				for _, rn := range pa.Runs {
+					if strings.TrimSpace(rn.Text) != "" {
+						hasText = true
+						break
+					}
+				}
+				if hasText {
+					break
+				}
+			}
+			if hasText {
+				cur.PadL = 91440
+			}
+		}
 		cur.Paras = paras
 		var sb strings.Builder
 		for pi, pa := range paras {
@@ -2638,6 +3227,13 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				// dgmFrame 上下文接管，不污染普通形状状态。
 				finalizeShape()
 				dgmFrame = &dgmFrameState{}
+				curTbl = ""
+				tblCells, tblRowH, tblColW = nil, nil, nil
+				tblHasBlip, tblBlipImg = nil, nil
+				tblRow, inTblTC = 0, 0
+				tblFirstRow, tblFirstCol, tblBandRow, tblBandCol, tblLastRow, tblLastCol = false, false, false, false, false, false
+				tblFills = tblStyleFills{}
+				tblCellLH = 0
 			case "dgm:relIds", "relIds":
 				// namespace: dgm（dgm:relIds）。Local 相同（relIds）
 				if dgmFrame != nil {
@@ -2668,6 +3264,7 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				sawOff, sawExt = false, false
 				curPhIdx = ""
 				styleFill, styleLn, styleFont = "", "", ""
+				styleFillIdx, styleLnIdx = -1, -1
 				inStyle, inFillRef, inLnRef, inFontRef = false, false, false, false
 				autofitScale, autofitLnRed = 0, 0
 			case "pic":
@@ -2684,6 +3281,43 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 			case "prstGeom":
 				if cur != nil {
 					cur.Geom = attrVal(t, "prst")
+				}
+			case "custGeom":
+				// 自由曲线：把 a:pathLst 拼成 SVG 路径，避免整块当矩形画
+				cpD.Reset()
+				cpW, cpH = 0, 0
+				cpOnPath = false
+			case "path":
+				if cur != nil {
+					cpOnPath = true
+					cpW = atoi64(attrVal(t, "w"))
+					cpH = atoi64(attrVal(t, "h"))
+				}
+			case "moveTo", "lnTo", "cubicBezTo":
+				if cpOnPath {
+					switch t.Name.Local {
+					case "moveTo":
+						cpCmd = "M"
+					case "lnTo":
+						cpCmd = "L"
+					default:
+						cpCmd = "C"
+					}
+					cpLetterPending = true
+				}
+			case "close":
+				if cpOnPath {
+					cpD.WriteString("Z")
+				}
+			case "pt":
+				if cpOnPath {
+					if cpLetterPending {
+						cpD.WriteString(cpCmd)
+						cpLetterPending = false
+					} else {
+						cpD.WriteString(" ")
+					}
+					cpD.WriteString(attrVal(t, "x") + " " + attrVal(t, "y"))
 				}
 			case "ph":
 				if cur != nil {
@@ -2791,10 +3425,78 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 					}
 					g.sawCh = true
 				}
+			case "tblPr":
+				if dgmFrame != nil {
+					for _, a := range t.Attr {
+						switch a.Name.Local {
+						case "firstRow":
+							tblFirstRow = a.Value == "1" || a.Value == "true"
+						case "firstCol":
+							tblFirstCol = a.Value == "1" || a.Value == "true"
+						case "bandRow":
+							tblBandRow = a.Value == "1" || a.Value == "true"
+						case "bandCol":
+							tblBandCol = a.Value == "1" || a.Value == "true"
+						case "lastRow":
+							tblLastRow = a.Value == "1" || a.Value == "true"
+						case "lastCol":
+							tblLastCol = a.Value == "1" || a.Value == "true"
+						}
+					}
+				}
+			case "tableStyleId":
+				if dgmFrame != nil {
+					id := strings.TrimSpace(readCharData(dec))
+					if id != "" && ctx.files != nil {
+						if tblStylesCache == nil {
+							tblStylesCache = parseTableStyles(ctx.files, ctx.theme, ctx.clrMap)
+						}
+						if fl, ok := tblStylesCache[id]; ok {
+							tblFills = fl
+						}
+					}
+				}
+			case "tbl":
+				if dgmFrame != nil {
+					curTbl = "tbl"
+				}
+			case "gridCol":
+				if curTbl != "" {
+					tblColW = append(tblColW, atoi64(attrVal(t, "w")))
+				}
+			case "tr":
+				if curTbl != "" {
+					tblCurH = atoi64(attrVal(t, "h"))
+					tblRowH = append(tblRowH, tblCurH)
+				}
+			case "tc":
+				if curTbl != "" {
+					inTblTC++
+					tblCurParas = nil
+					tblCellLH = 0
+					tblHasBlip = append(tblHasBlip, false)
+					tblBlipImg = append(tblBlipImg, "")
+				}
 			case "txBody":
 				inTxBody = true
 				shapeDefault = runDef{}
 				paras = nil
+			case "oMathPara", "oMath":
+				// 在段落内（或段落外）进公式：收片段原文，走 Word 的 ommlToLatex。
+				// oMathPara 只进场不自收（其内 oMath 结束时发 run）。
+				if inPara || !inTxBody {
+					if !inMath {
+						inMath = true
+						mathFrag.Reset()
+					}
+					writeOMMLStart(&mathFrag, t)
+				} else if inMath {
+					writeOMMLStart(&mathFrag, t)
+				}
+			case "e", "num", "den", "deg", "beg", "end", "sub", "sup", "sub2", "sup2", "sSub", "sSup", "sSubSup", "sPre", "f", "rad", "nary", "acc", "bar", "d", "m", "func", "groupChr", "limLow", "limUpp", "eqArr", "box", "borderBox", "chr", "oMathParaPr", "mPr", "fName", "lim", "mr", "fPr", "radPr", "sSubPr", "sSupPr", "sSubSupPr", "sPrePr", "naryPr", "dPr", "accPr", "barPr", "groupChrPr", "borderBoxPr", "boxPr", "funcPr", "eqArrPr", "degHide", "sty", "scr", "litMir", "grow", "subHide", "supHide", "ctrlPr", "argPr", "begChr", "endChr", "sepChr", "jc", "i":
+				if inMath && local != "t" {
+					writeOMMLStart(&mathFrag, t)
+				}
 			case "p":
 				pPrMarL = 0
 				if inTxBody {
@@ -2816,11 +3518,34 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 							curPara.Align = mapAlign(a.Value)
 						}
 					}
+					// 左缩进：marL 优先；只有 lvl 时按母版 bodyStyle 的
+					// 457200*lvl（lvl3 = 914400）占位（第 44 页标题缩进）
+					if pPrMarL > 0 {
+						curPara.MarL = pPrMarL
+					} else if lv := atoi64(attrVal(t, "lvl")); lv > 0 {
+						curPara.MarL = 457200 * lv
+					}
+					if iv := attrVal(t, "indent"); iv != "" {
+						curPara.Indent = atoi64(iv)
+						curPara.HasIndent = true
+					}
+					// 母版 bodyStyle lvl1 继承（仅正文占位符：段落没写 marL 时补）
+					if curPara.MarL == 0 && cur != nil && (cur.Ph == "body" || curPhIdx != "") {
+						curPara.MasterMarL = ctx.masterMarL
+						curPara.MasterIndent = ctx.masterIndent
+						curPara.HasMasterIndent = ctx.masterHasIndent
+					}
 				}
 			case "bodyPr":
 				for _, a := range t.Attr {
-					if a.Name.Local == "anchor" {
+					switch a.Name.Local {
+					case "anchor":
 						bodyVanchor = mapVanchor(a.Value)
+					case "lIns":
+						// 左内边距（SmartArt/文本框都把文字让开左侧图示）
+						if cur != nil {
+							cur.PadL = atoi64(a.Value)
+						}
 					}
 				}
 			case "lvl1pPr":
@@ -2843,7 +3568,9 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 					}
 				}
 			case "r":
-				if inPara {
+				if inMath {
+					writeOMMLStart(&mathFrag, t)
+				} else if inPara {
 					inRun = true
 					curRun = &runDef{}
 				}
@@ -2858,7 +3585,9 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 					paraHasRun = true
 				}
 			case "rPr":
-				if (inRun || inFld) && curRun != nil {
+				if inMath {
+					writeOMMLStart(&mathFrag, t)
+				} else if (inRun || inFld) && curRun != nil {
 					for _, a := range t.Attr {
 						switch a.Name.Local {
 						case "sz":
@@ -2903,8 +3632,9 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				case inSpPr:
 					fillCtx = "shape"
 				case inTxBody:
-					// rPr 外的 solidFill（罕见），按形状填充处理
-					fillCtx = "shape"
+					// txBody 内但不在 run 里（lstStyle/lvlNpPr 的 defRPr）= 文字
+					// 默认色，不是形状填充（否则幻灯片编号变黑块）
+					fillCtx = "defrpr"
 				default:
 					fillCtx = "shape"
 				}
@@ -2937,20 +3667,46 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				if inPara && inPPr {
 					inLnSpc = true
 				}
-			case "spcPct":
-				if inPara && inPPr && inLnSpc && cur != nil {
-					if v := atoi64(attrVal(t, "val")); v > 0 {
-						cur.LineHeight = float64(v) / 100000
+			case "spcBef":
+				if inPara && inPPr {
+					inSpcBef = true
+					if curPara != nil {
+						curPara.HasSpaceBefore = true
 					}
+				}
+			case "spcPct":
+				if inPara && inPPr && inSpcBef && curPara != nil {
+					if v := atoi64(attrVal(t, "val")); v > 0 {
+						curPara.SpaceBeforePct = float64(v) / 100000
+						curPara.HasSpaceBefore = true
+					}
+				} else if inPara && inPPr && inLnSpc {
+					if v := atoi64(attrVal(t, "val")); v > 0 {
+						if curTbl != "" && inTblTC > 0 {
+							tblCellLH = float64(v) / 100000
+						} else if cur != nil {
+							cur.LineHeight = float64(v) / 100000
+							if curPara != nil {
+								curPara.LineHeight = float64(v) / 100000
+							}
+						}
+					}
+				}
+			case "spcPts":
+				if inPara && inPPr && inSpcBef && curPara != nil {
+					if v := atoi64(attrVal(t, "val")); v > 0 {
+						curPara.SpaceBeforePt = float64(v) / 100
+						curPara.HasSpaceBefore = true
+					}
+				}
+			case "buFont":
+				if inPara {
+					paraBuFont = attrVal(t, "typeface")
 				}
 			case "buChar":
 				if inPara && cur != nil && !cur.Numbered {
 					cur.Bullet = true
-					paraBuChar = attrVal(t, "char")
-					if paraBuChar == "" || paraBuChar == "\uf0b7" || paraBuChar == "\ue00a" {
-						// Wingdings 圆点字符 → 标准圆点（浏览器无 Wingdings 映射）
-						paraBuChar = "•"
-					}
+					paraBuChar = resolveBulletChar(attrVal(t, "char"), paraBuFont)
 					if curPara != nil {
 						curPara.Bullet = true
 						curPara.BulletChar = paraBuChar
@@ -2965,8 +3721,18 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				inStyle = true
 			case "fillRef":
 				inFillRef = inStyle
+				if inStyle {
+					if v, e := strconv.Atoi(attrVal(t, "idx")); e == nil {
+						styleFillIdx = v
+					}
+				}
 			case "lnRef":
 				inLnRef = inStyle
+				if inStyle {
+					if v, e := strconv.Atoi(attrVal(t, "idx")); e == nil {
+						styleLnIdx = v
+					}
+				}
 			case "fontRef":
 				inFontRef = inStyle
 			case "normAutofit":
@@ -3006,6 +3772,15 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 			case "outerShdw":
 				if cur != nil && inSpPr && !inRun && !inFld && !inEndPr {
 					cur.Shadow = true
+				}
+			case "noFill":
+				// 形状显式无填充 / 显式无描边（a:ln 里的是描边）
+				if cur != nil && inSpPr && !inRun && !inFld && !inEndPr {
+					if inLn {
+						cur.LineNone = true
+					} else {
+						cur.FillNone = true
+					}
 				}
 			case "glow":
 				if cur != nil && inSpPr && !inRun && !inFld && !inEndPr {
@@ -3059,7 +3834,7 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 						slide.Bg = hex
 					}
 				default:
-					hex := readColorElement(dec, t, ctx.theme, ctx.clrMap)
+					hex, alpha := readColorElementA(dec, t, ctx.theme, ctx.clrMap)
 					if hex != "" {
 						switch fillCtx {
 						case "run":
@@ -3076,16 +3851,28 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 							}
 						case "shape":
 							if cur != nil && cur.Fill == "" {
-								cur.Fill = hex
+								if alpha == 0 {
+									// a:alpha=0 是"完全透明"（版式六边形装饰），不能当白色实填
+									cur.FillNone = true
+								} else {
+									cur.Fill = hex
+									if alpha < 100 {
+										cur.FillAlpha = alpha
+									}
+								}
 							}
 						case "ln":
 							if cur != nil && cur.LineColor == "" {
 								cur.LineColor = hex
+								if alpha < 100 {
+									cur.LineAlpha = alpha
+								}
 							}
 						}
 						// 渐变停止色（形状渐变取前两个，hashless）
 						if inGs && fillCtx == "shape" && cur != nil && len(gsColors) < 2 {
 							gsColors = append(gsColors, strings.TrimPrefix(hex, "#"))
+							gsAlphas = append(gsAlphas, alpha)
 						}
 						// 发光色
 						if inGlow && cur != nil && cur.GlowColor == "" {
@@ -3094,8 +3881,12 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 					}
 				}
 			case "t":
-				if (inRun || inFld) && curRun != nil {
+				if inMath {
 					text := readCharData(dec)
+					mathFrag.WriteString("<m:t>" + escapeXMLText(text) + "</m:t>")
+				} else if (inRun || inFld) && curRun != nil {
+					text := readCharData(dec)
+					text = strings.ReplaceAll(text, "\uf02d", "-")
 					curRun.Text += text
 					if strings.TrimSpace(text) != "" {
 						paraHasRun = true
@@ -3109,7 +3900,18 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 					inBgBlipFill = true
 				}
 			case "blip":
-				if inBlipFill {
+				if curTbl != "" && inTblTC > 0 {
+					for _, a := range t.Attr {
+						if a.Name.Local == "embed" && len(tblHasBlip) > 0 {
+							if target, ok := rels[a.Value]; ok {
+								if img, ok2 := loadMedia(files, name, target); ok2 {
+									tblHasBlip[len(tblHasBlip)-1] = true
+									tblBlipImg[len(tblBlipImg)-1] = img
+								}
+							}
+						}
+					}
+				} else if inBlipFill {
 					for _, a := range t.Attr {
 						if a.Name.Local == "embed" {
 							curBlipRID = a.Value
@@ -3125,6 +3927,12 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 			case "spPr":
 				if cur != nil || inPic {
 					inSpPr = true
+					// pic 的 spPr 紧跟 blipFill 关闭后才到；但 blipFill 的
+					// EndElement 若被 extLst 等嵌套元素干扰会漏复位，
+					// 这里在 spPr 开始时强制复位，避免 a:ext 被吞（第43页现象）
+					if inPic {
+						inBlipFill = false
+					}
 				}
 			case "ln":
 				inLn = true
@@ -3137,6 +3945,15 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 		case xml.EndElement:
 			local := t.Name.Local
 			switch local {
+			case "path":
+				if cpOnPath && cur != nil && cpD.Len() > 0 && cur.Path == "" {
+					cur.Path = cpD.String()
+					cur.PathW, cur.PathH = cpW, cpH
+					if cur.Geom == "" {
+						cur.Geom = "custom"
+					}
+				}
+				cpOnPath = false
 			case "sp", "cxnSp":
 				if cur != nil && cur.Kind != "pic" {
 					// 占位符无自有 xfrm 时从版式/母版继承几何。
@@ -3178,7 +3995,13 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 							if rc, err := f.Open(); err == nil {
 								raw, _ := io.ReadAll(rc)
 								rc.Close()
-								if svg, ok := ooxmlchart.Render(raw); ok {
+								accents := make([]string, 0, 6)
+								for _, slot := range []string{"accent1", "accent2", "accent3", "accent4", "accent5", "accent6"} {
+									if v, ok2 := theme[slot]; ok2 && v != "" {
+										accents = append(accents, "#"+strings.TrimPrefix(v, "#"))
+									}
+								}
+								if svg, ok := ooxmlchart.RenderSized(raw, accents, dgmFrame.cx, dgmFrame.cy); ok {
 									shapes = append(shapes, shapeDef{
 										Kind: "pic",
 										Img:  "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg)),
@@ -3192,6 +4015,37 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				// round32 SmartArt：帧关闭 → 解析 diagrams（优先微软预渲染
 				// drawing*.xml 的最终几何），转为 slide 系形状追加。
 				// slide5/6/7/15 的时间轴/流程图此前整块丢失（round29 已知差距）。
+				if dgmFrame != nil && curTbl != "" && len(tblCells) > 0 {
+					for _, c := range tblCells {
+						c.X += dgmFrame.x
+						c.Y += dgmFrame.y
+						dup := false
+						for _, o := range shapes {
+							if o.Cx <= 0 || o.Cy <= 0 || c.Cx <= 0 || c.Cy <= 0 {
+								continue
+							}
+							ix1 := max64(o.X, c.X)
+							iy1 := max64(o.Y, c.Y)
+							ix2 := min64(o.X+o.Cx, c.X+c.Cx)
+							iy2 := min64(o.Y+o.Cy, c.Y+c.Cy)
+							if ix2 <= ix1 || iy2 <= iy1 {
+								continue
+							}
+							inter := (ix2 - ix1) * (iy2 - iy1)
+							// 只对图片单元格去重（表格被 OLE/EMF 图片回退时防重复）。
+							// 文字单元格即使整片压在正文占位符上也要保留（第 47 页整表丢失）
+							if c.Kind == "pic" && float64(inter) > 0.6*float64(c.Cx*c.Cy) {
+								dup = true
+								break
+							}
+						}
+						if !dup {
+							shapes = append(shapes, c)
+						}
+					}
+					curTbl = ""
+					tblCells = nil
+				}
 				if dgmFrame != nil && dgmFrame.dmRID != "" && dgmFrame.cx > 0 {
 					relIDs := map[string]string{"dm": dgmFrame.dmRID}
 					if sa := parseSmartArt(relIDs, rels, files, theme, name, dgmFrame.x, dgmFrame.y, dgmFrame.cx, dgmFrame.cy); len(sa) > 0 {
@@ -3211,6 +4065,13 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				inBlipFill = false
 			case "pic":
 				if cur != nil {
+					// oleObj/Fallback 里的 pic：几何只在外层 graphicFrame（dgmFrame），
+					// 自身 spPr 无 off/ext 时回退到帧几何（第43页 MathType 公式图）
+					if cur.Kind == "pic" && dgmFrame != nil && dgmFrame.cx > 0 {
+						if cur.Cx == 0 {
+							cur.X, cur.Y, cur.Cx, cur.Cy = dgmFrame.x, dgmFrame.y, dgmFrame.cx, dgmFrame.cy
+						}
+					}
 					// 解析图片字节
 					if curBlipRID != "" && rels != nil {
 						if target, ok := rels[curBlipRID]; ok {
@@ -3226,14 +4087,51 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 					inBlipFill = false
 					curBlipRID = ""
 				}
+			case "oMathPara", "e", "num", "den", "deg", "beg", "end", "sub", "sup", "sub2", "sup2", "sSub", "sSup", "sSubSup", "sPre", "f", "rad", "nary", "acc", "bar", "d", "m", "func", "groupChr", "limLow", "limUpp", "eqArr", "box", "borderBox", "chr", "oMathParaPr", "mPr", "fName", "lim", "mr", "fPr", "radPr", "sSubPr", "sSupPr", "sSubSupPr", "sPrePr", "naryPr", "dPr", "accPr", "barPr", "groupChrPr", "borderBoxPr", "boxPr", "funcPr", "eqArrPr", "degHide", "sty", "scr", "grow", "subHide", "supHide", "ctrlPr", "argPr", "begChr", "endChr", "sepChr", "jc":
+				if inMath {
+					writeOMMLEnd(&mathFrag, t)
+				}
+			case "oMath":
+				if inMath {
+					writeOMMLEnd(&mathFrag, t)
+					frag := mathFrag.String()
+					// oMathPara 包裹：只取内层 oMath（外层未闭合会让成树失败）
+					if i := strings.Index(frag, "<m:oMath>"); i > 0 {
+						frag = frag[i:]
+					}
+					latex := ommlToLatex(frag)
+					mathFrag.Reset()
+					inMath = false
+					if latex != "" && curPara != nil {
+						// 公式对象内混入的中文说明切成普通 run（否则 KaTeX 报错吞字）
+						for _, seg := range splitCJKText(latex) {
+							if seg[1].(string) == "" {
+								continue
+							} else if seg[0].(bool) {
+								curPara.Runs = append(curPara.Runs, runDef{Text: seg[1].(string)})
+							} else {
+								curPara.Runs = append(curPara.Runs, runDef{Math: seg[1].(string)})
+							}
+						}
+						paraHasRun = true
+					} else if frag != "" && curPara != nil {
+						curPara.Runs = append(curPara.Runs, runDef{Text: "\u00a0"})
+					}
+				}
 			case "p":
+				if inMath {
+					inMath = false
+					mathFrag.Reset()
+				}
 				if inPara {
 					finalizePara()
 					inPara = false
 				}
 				buClrDepth = 0
 			case "r":
-				if inRun {
+				if inMath {
+					writeOMMLEnd(&mathFrag, t)
+				} else if inRun {
 					if curPara != nil && curRun != nil {
 						curPara.Runs = append(curPara.Runs, *curRun)
 						if strings.TrimSpace(curRun.Text) != "" {
@@ -3254,9 +4152,163 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				}
 			case "txBody":
 				finalizePara()
+				if curTbl != "" && inTblTC > 0 {
+					tblCurParas = append(tblCurParas, paras...)
+					paras = nil
+				}
 				inTxBody = false
 				inLstLvl1 = false
 				inShapeDefRPr = false
+			case "tc":
+				if curTbl != "" && inTblTC > 0 {
+					inTblTC--
+					col := len(tblHasBlip) - 1
+					if col < 0 {
+						col = 0
+					}
+					if len(tblColW) == 0 {
+						tblColW = []int64{0}
+					}
+					// x from preceding cols in this row: recompute via stored per-cell index
+					// (col index within row = cells so far - row*cols)
+					ci := col % len(tblColW)
+					var cx int64
+					for k := 0; k < ci; k++ {
+						cx += tblColW[k]
+					}
+					cw := tblColW[ci]
+					var cy int64
+					for k := 0; k < tblRow && k < len(tblRowH); k++ {
+						cy += tblRowH[k]
+					}
+					ch := tblCurH
+					if tblRow < len(tblRowH) {
+						ch = tblRowH[tblRow]
+					}
+					var txt strings.Builder
+					for pi, pa := range tblCurParas {
+						if pi > 0 {
+							txt.WriteString("\n")
+						}
+						for _, rn := range pa.Runs {
+							txt.WriteString(rn.Text)
+						}
+					}
+					cell := shapeDef{Kind: "text", X: cx, Y: cy, Cx: cw, Cy: ch, Text: txt.String(), Paras: tblCurParas, Vanchor: "t"}
+					// 行距：单元格段落的 spcPct（第 44 页表每段 150%）
+					if tblCellLH > 0 {
+						cell.LineHeight = tblCellLH
+					}
+					// 填充：表格样式区域色优先，缺项回退旧硬编码。
+					// 优先级：firstRow/firstCol（tblPr 开关）> lastRow/lastCol
+					// > band1H/band1V（bandRow/bandCol 开关，奇偶行）> wholeTbl。
+					// 全空样式（无 tableStyles.xml 或无此 styleId）走旧逻辑。
+					// 填充规则（对照 LO 实测，第 44/47 页同一样式两格不同）：
+					// - wholeTbl 只给边框样式参考色，不作整表填充；
+					// - firstRow 填充 + 白字只盖 tblRow==0；
+					// - firstCol 填充只盖 ci==0 且不与 firstRow 叠（表头已盖）；
+					// - band1H 只盖偶数数据行（tblRow>=1 且 %2==1，即 LO 的第 2 行）；
+					// - band1V 同理只盖 ci>=1 且 %2==1。
+					// 无 tableStyleId / 无样式时回退旧硬编码。
+					nc := len(tblColW)
+					if nc == 0 {
+						nc = 1
+					}
+					hasStyle := tblFills.firstRow != "" || tblFills.firstCol != "" || tblFills.lastRow != "" || tblFills.lastCol != "" || tblFills.band1H != "" || tblFills.band1V != "" || tblFills.whole != ""
+					fill := ""
+					isHdr := tblFirstRow && tblRow == 0
+					isFirstCol := tblFirstCol && ci == 0 && !isHdr
+					isLastRow := tblLastRow && len(tblRowH) > 0 && tblRow == len(tblRowH)-1
+					isLastCol := tblLastCol && ci == nc-1
+					isBandH := tblBandRow && tblRow >= 1 && tblRow%2 == 1 && !isHdr
+					isBandV := tblBandCol && ci >= 1 && ci%2 == 1 && !isHdr && !isFirstCol
+					switch {
+					case isHdr && tblFills.firstRow != "":
+						fill = tblFills.firstRow
+					case isFirstCol && tblFills.firstCol != "":
+						fill = tblFills.firstCol
+					case isLastRow && tblFills.lastRow != "":
+						fill = tblFills.lastRow
+					case isLastCol && tblFills.lastCol != "":
+						fill = tblFills.lastCol
+					case isBandH && tblFills.band1H != "":
+						fill = tblFills.band1H
+					case isBandV && tblFills.band1V != "":
+						fill = tblFills.band1V
+					}
+					if hasStyle {
+						if fill != "" {
+							cell.Fill = fill
+						} else if tblFills.whole != "" {
+							// wholeTbl 浅色打底（LO 第 47 页整表 #EEF4E7）
+							cell.Fill = tblFills.whole
+						} else {
+							cell.Fill = "#FFFFFF"
+						}
+					} else if tblRow == 0 {
+						cell.Fill = "#EEF4E7"
+					} else {
+						cell.Fill = "#FFFFFF"
+					}
+					// 表头/firstCol 白字：给 run 补 tcTxStyle 色（仅在有填充时）
+					if fill != "" {
+						tx := ""
+						if isHdr && tblFills.firstRowTx != "" {
+							tx = tblFills.firstRowTx
+						} else if isFirstCol && tblFills.firstColTx != "" {
+							tx = tblFills.firstColTx
+						}
+						if tx != "" {
+							for pi := range cell.Paras {
+								for ri := range cell.Paras[pi].Runs {
+									if cell.Paras[pi].Runs[ri].Color == "" {
+										cell.Paras[pi].Runs[ri].Color = tx
+									}
+								}
+							}
+							if cell.Color == "" {
+								cell.Color = tx
+							}
+						}
+					}
+					cell.LineColor = "#B7C9A8"
+					cell.LineWpt = 1
+					if col < len(tblHasBlip) && tblHasBlip[col] && tblBlipImg[col] != "" {
+						cell.Kind = "pic"
+						cell.Img = tblBlipImg[col]
+						cell.Text = ""
+						cell.Paras = nil
+					}
+					if len(cell.Paras) > 0 {
+						for _, pa := range cell.Paras {
+							for _, rn := range pa.Runs {
+								if strings.TrimSpace(rn.Text) != "" {
+									if cell.Color == "" {
+										cell.Color = rn.Color
+									}
+									if cell.SizePt == 0 {
+										cell.SizePt = rn.SizePt
+									}
+									if !cell.Bold {
+										cell.Bold = rn.Bold
+									}
+									break
+								}
+							}
+							if pa.Align != "" {
+								cell.Align = pa.Align
+								break
+							}
+						}
+					}
+					tblCells = append(tblCells, cell)
+				}
+			case "tr":
+				if curTbl != "" {
+					tblRow++
+				}
+			case "tbl":
+				// frame geometry applied at graphicFrame end
 			case "lvl1pPr":
 				inLstLvl1 = false
 			case "defRPr":
@@ -3269,8 +4321,14 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				// 渐变结束：前两个停止色 → Gradient（hashless "C1,C2"）
 				if fillCtx == "shape" && cur != nil && cur.Gradient == "" && len(gsColors) == 2 {
 					cur.Gradient = gsColors[0] + "," + gsColors[1]
+					// 渐变下的首停 FillAlpha 不能再当纯色不透明度用
+					cur.FillAlpha = 0
+					if len(gsAlphas) == 2 && (gsAlphas[0] < 100 || gsAlphas[1] < 100) {
+						cur.GradAlpha = fmt.Sprintf("%d,%d", gsAlphas[0], gsAlphas[1])
+					}
 				}
 				gsColors = nil
+				gsAlphas = nil
 				fillCtx = ""
 			case "bg":
 				// 背景图：p:bg/bgPr/blipFill/blip@r:embed → 解析图片为 data URL
@@ -3290,6 +4348,15 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				inSpPr = false
 			case "ln":
 				inLn = false
+			case "fillRef":
+				// 不重置就会把后面的 fontRef 颜色当成 fillRef（封面标题变绿）
+				inFillRef = false
+			case "lnRef":
+				inLnRef = false
+			case "fontRef":
+				inFontRef = false
+			case "style":
+				inStyle = false
 			case "transition":
 				inTransition = false
 			case "pPr":
@@ -3297,6 +4364,8 @@ func parseSlide(r io.Reader, name string, files map[string]*zip.File, rels map[s
 				pPrMarL = 0
 			case "lnSpc":
 				inLnSpc = false
+			case "spcBef":
+				inSpcBef = false
 			case "gs":
 				inGs = false
 			case "glow":
@@ -3378,6 +4447,19 @@ func readMediaData(files map[string]*zip.File, f *zip.File, mediaPath string) (s
 	if err != nil {
 		return "", false
 	}
+	// EMF/WMF 浏览器不能显示：EMF 转占位 SVG（文字标签按原坐标），WMF 直接跳过由前端隐藏
+	if strings.HasSuffix(strings.ToLower(mediaPath), ".emf") {
+		if svg, ok := emfPlaceholderSVG(raw); ok {
+			return "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg)), true
+		}
+		return "", false
+	}
+	if strings.HasSuffix(strings.ToLower(mediaPath), ".wmf") {
+		if svg, ok := wmfPlaceholderSVG(raw); ok {
+			return "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg)), true
+		}
+		return "", false
+	}
 	mime := mimeOf(mediaPath)
 	enc := base64.StdEncoding.EncodeToString(raw)
 	return "data:" + mime + ";base64," + enc, true
@@ -3398,6 +4480,10 @@ func mimeOf(path string) string {
 		return "image/svg+xml"
 	case strings.HasSuffix(lower, ".webp"):
 		return "image/webp"
+	case strings.HasSuffix(lower, ".emf"):
+		return "image/x-emf"
+	case strings.HasSuffix(lower, ".wmf"):
+		return "image/x-wmf"
 	default:
 		return "application/octet-stream"
 	}
@@ -3439,6 +4525,29 @@ func atoi(s string) int {
 }
 
 func atoi64(s string) int64 {
+	// 带符号版：indent 可为负（悬挂缩进），atoi64 只认数字会把 -274320 读成 0
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	}
+	n := int64(0)
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			break
+		}
+		n = n*10 + int64(r-'0')
+	}
+	if neg {
+		return -n
+	}
+	return n
+}
+
+// atoi64signed 与 atoi64 相同（保留名义以便调用处自证带符号语义）
+func atoi64signed(s string) int64 { return atoi64(s) }
+
+func atoi64old(s string) int64 {
 	n := int64(0)
 	for _, r := range s {
 		if r < '0' || r > '9' {
@@ -3513,4 +4622,514 @@ func parseCoreProps(r io.Reader, meta *core.Meta) {
 			depth--
 		}
 	}
+}
+
+// resolveBulletChar 把 Wingdings 等符号字体中的 buChar 映射为真实字符
+// （浏览器无 Wingdings 字体映射，否则段首出现 "p" 之类原码）。
+func resolveBulletChar(ch, font string) string {
+	if ch == "" {
+		return "•"
+	}
+	f := strings.ToLower(font)
+	wing := strings.Contains(f, "wingdings")
+	switch ch {
+	case "\uf0b7", "\uf09b", "\ue00a":
+		return "•"
+	}
+	if wing {
+		switch ch {
+		case "p":
+			return "■"
+		case "Ø", "\uf0d8":
+			return "•"
+		case "q":
+			return "□"
+		case "ü", "\uf0fc":
+			return "✔"
+		case "û", "\uf0fb":
+			return "✘"
+		}
+	}
+	return ch
+}
+
+// OMML→LaTeX 引擎：与 Word 解析器共用同一实现（复制自 parser/docx，
+// 同包 pptx 内独立一份，避免 docx↔pptx 循环依赖）。
+// nsPrefixOf 将命名空间 URI 映射为 OOXML 惯用前缀。OMML 原文回写需要
+// m:/w: 前缀（document.xml 根节点已声明 xmlns:m / xmlns:w）。
+func nsPrefixOf(space string) string {
+	switch space {
+	case "http://schemas.openxmlformats.org/officeDocument/2006/math":
+		return "m"
+	case "http://schemas.openxmlformats.org/wordprocessingml/2006/main":
+		return "w"
+	case "http://www.w3.org/XML/1998/namespace":
+		return "xml"
+	}
+	return ""
+}
+
+// writeOMMLStart 输出带前缀的起始标签（属性同样按命名空间重建前缀，
+// 如 m:val / w:ascii —— serializeStart 只保留局部名，会丢命名空间）。
+func writeOMMLStart(sb *strings.Builder, t xml.StartElement) {
+	sb.WriteString("<")
+	if p := nsPrefixOf(t.Name.Space); p != "" {
+		sb.WriteString(p + ":")
+	}
+	sb.WriteString(t.Name.Local)
+	for _, a := range t.Attr {
+		// pptx 里 <m:oMath xmlns:m=...> 的命名空间声明被解码器当普通属性
+		// （Local=m、值=URI），写回会形成伪属性 m="http://..." 污染片段：跳过。
+		if a.Name.Space == "xmlns" && a.Name.Local == "m" && strings.HasPrefix(a.Value, "http") {
+			continue
+		}
+		sb.WriteString(" ")
+		if p := nsPrefixOf(a.Name.Space); p != "" {
+			sb.WriteString(p + ":")
+		}
+		sb.WriteString(a.Name.Local + `="` + escapeXMLAttr(a.Value) + `"`)
+	}
+	sb.WriteString(">")
+}
+
+// writeOMMLEnd 输出带前缀的结束标签。
+func writeOMMLEnd(sb *strings.Builder, t xml.EndElement) {
+	sb.WriteString("</")
+	if p := nsPrefixOf(t.Name.Space); p != "" {
+		sb.WriteString(p + ":")
+	}
+	sb.WriteString(t.Name.Local + ">")
+}
+
+// escapeXMLText 转义文本节点内容（decoder 已把实体还原，回写前重新转义）。
+func escapeXMLText(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	return s
+}
+
+// escapeXMLAttr 转义属性值（含引号）。
+func escapeXMLAttr(s string) string {
+	s = escapeXMLText(s)
+	s = strings.ReplaceAll(s, `"`, "&quot;")
+	return s
+}
+
+// ommlToLatex 将 OMML 片段转为 LaTeX。失败返回空字符串。
+//
+// 实现说明：先用 xml.Decoder 把片段解析成内存树（节点名 + 文本 + 子节点），
+// 再递归下降生成 LaTeX。旧实现边流式读边转换，深度计数与子树消费不一致，
+// 嵌套结构（分数套下标套上标）会产生错位的乱码，故整体重写。
+func ommlToLatex(omml string) string {
+	dec := xml.NewDecoder(strings.NewReader(omml))
+	dec.Strict = false
+	var roots []*ommlNode
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		if start, ok := tok.(xml.StartElement); ok {
+			if start.Name.Local == "oMath" || start.Name.Local == "oMathPara" {
+				n, ok2 := parseOMMLNode(dec, start.Name.Local)
+				if ok2 {
+					roots = append(roots, n)
+				}
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, r := range roots {
+		writeNodeLatex(&sb, r)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// ommlNode 是 OMML 片段的轻量内存树节点。
+type ommlNode struct {
+	name     string
+	text     string
+	children []*ommlNode
+}
+
+// parseOMMLNode 消费 start 元素及其子树，构建内存节点。失败返回 ok=false（此时子树已被消费或出错）。
+func parseOMMLNode(dec *xml.Decoder, name string) (*ommlNode, bool) {
+	n := &ommlNode{name: name}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			child, ok := parseOMMLNode(dec, t.Name.Local)
+			if !ok {
+				return nil, false
+			}
+			n.children = append(n.children, child)
+		case xml.CharData:
+			n.text += string(t)
+		case xml.EndElement:
+			return n, true
+		}
+	}
+}
+
+// child 返回第一个名为 name 的子节点；没有则返回 nil。
+func (n *ommlNode) child(name string) *ommlNode {
+	for _, c := range n.children {
+		if c.name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+// childrenOf 返回全部名为 name 的子节点。
+func (n *ommlNode) childrenOf(name string) []*ommlNode {
+	var out []*ommlNode
+	for _, c := range n.children {
+		if c.name == name {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// writeNodeLatex 递归输出一个 OMML 节点的 LaTeX 表示。
+func writeNodeLatex(sb *strings.Builder, n *ommlNode) {
+	switch n.name {
+	case "oMath", "oMathPara", "r", "e", "num", "den", "deg", "sub", "sup",
+		"fPr", "sSubPr", "sSupPr", "sSubSupPr", "naryPr", "dPr", "radPr",
+		"ctrlPr", "argPr", "mPr", "lim", "boxPr", "barPr", "accPr",
+		"groupChrPr", "borderBoxPr", "funcPr", "eqArrPr", "mr":
+		// 容器/属性节点：属性（ctrlPr 等）不输出内容；其余递归子节点
+		switch n.name {
+		case "ctrlPr", "fPr", "sSubPr", "sSupPr", "sSubSupPr", "naryPr", "dPr",
+			"radPr", "argPr", "mPr", "boxPr", "barPr", "accPr", "groupChrPr",
+			"borderBoxPr", "funcPr", "eqArrPr":
+			return
+		}
+		for _, c := range n.children {
+			writeNodeLatex(sb, c)
+		}
+	case "t", "i", "lit": // 公式文本 run
+		sb.WriteString(ommlText(n.text))
+	case "f": // 分数 \frac{num}{den}
+		num, den := n.child("num"), n.child("den")
+		sb.WriteString("\\frac{")
+		if num != nil {
+			writeChildrenLatex(sb, num)
+		}
+		sb.WriteString("}{")
+		if den != nil {
+			writeChildrenLatex(sb, den)
+		}
+		sb.WriteString("}")
+	case "rad": // 根式 \sqrt{e} 或 \sqrt[deg]{e}
+		deg, e := n.child("deg"), n.child("e")
+		sb.WriteString("\\sqrt")
+		if deg != nil && strings.TrimSpace(latexOf(deg)) != "" {
+			sb.WriteString("[")
+			writeChildrenLatex(sb, deg)
+			sb.WriteString("]")
+		}
+		sb.WriteString("{")
+		if e != nil {
+			writeChildrenLatex(sb, e)
+		}
+		sb.WriteString("}")
+	case "sSup": // 上标 base^{sup}
+		e, sup := n.child("e"), n.child("sup")
+		writeOptLatex(sb, e)
+		sb.WriteString("^{")
+		writeOptLatex(sb, sup)
+		sb.WriteString("}")
+	case "sSub": // 下标 base_{sub}
+		e, sub := n.child("e"), n.child("sub")
+		writeOptLatex(sb, e)
+		sb.WriteString("_{")
+		writeOptLatex(sb, sub)
+		sb.WriteString("}")
+	case "sSubSup": // 上下标 base_{sub}^{sup}
+		e, sub, sup := n.child("e"), n.child("sub"), n.child("sup")
+		writeOptLatex(sb, e)
+		sb.WriteString("_{")
+		writeOptLatex(sb, sub)
+		sb.WriteString("}^{")
+		writeOptLatex(sb, sup)
+		sb.WriteString("}")
+	case "sPre": // 前置上下标 _{sub}^{sup}base
+		sub, sup, e := n.child("sub"), n.child("sup"), n.child("e")
+		sb.WriteString("_{")
+		writeOptLatex(sb, sub)
+		sb.WriteString("}^{")
+		writeOptLatex(sb, sup)
+		sb.WriteString("}")
+		writeOptLatex(sb, e)
+	case "d": // 定界符 \left( e \right)
+		open, close, sep := "(", ")", ", "
+		if dPr := n.child("dPr"); dPr != nil {
+			if b := dPr.child("begChr"); b != nil {
+				open = strings.Trim(b.text, "\"")
+			}
+			if b := dPr.child("endChr"); b != nil {
+				close = strings.Trim(b.text, "\"")
+			}
+		}
+		// 空 begChr/endChr 表示"无定界符"（Word 里常见）：\left 必须带一个定界符，
+		// 否则 KaTeX 报错；且 \left 与后续内容之间必须有空格，防止黏成 \leftPM。
+		// 无边框时用 "." （\left. 是合法的"空定界符"）。
+		if open == "" {
+			open = "."
+		}
+		if close == "" {
+			close = "."
+		}
+		// 多个 e 之间用分隔符连接
+		es := n.childrenOf("e")
+		sb.WriteString("\\left " + open)
+		for i, e := range es {
+			if i > 0 {
+				sb.WriteString(sep)
+			}
+			writeChildrenLatex(sb, e)
+		}
+		sb.WriteString("\\right " + close)
+	case "nary": // 求和/积分等大型运算符
+		chr := naryChrOf(n)
+		sb.WriteString(chr)
+		if sub := n.child("sub"); sub != nil {
+			sb.WriteString("_{")
+			writeChildrenLatex(sb, sub)
+			sb.WriteString("}")
+		}
+		if sup := n.child("sup"); sup != nil {
+			sb.WriteString("^{")
+			writeChildrenLatex(sb, sup)
+			sb.WriteString("}")
+		}
+		if e := n.child("e"); e != nil {
+			writeChildrenLatex(sb, e)
+		}
+	case "func": // 函数名 + 参数
+		if fName := n.child("fName"); fName != nil {
+			writeChildrenLatex(sb, fName)
+		}
+		if e := n.child("e"); e != nil {
+			sb.WriteString("(")
+			writeChildrenLatex(sb, e)
+			sb.WriteString(")")
+		}
+	case "limLow": // 下极限 \lim_{below}
+		if e := n.child("e"); e != nil {
+			writeChildrenLatex(sb, e)
+		}
+		if lim := n.child("lim"); lim != nil {
+			sb.WriteString("_{")
+			writeChildrenLatex(sb, lim)
+			sb.WriteString("}")
+		}
+	case "limUpp": // 上极限
+		if e := n.child("e"); e != nil {
+			writeChildrenLatex(sb, e)
+		}
+		if lim := n.child("lim"); lim != nil {
+			sb.WriteString("^{")
+			writeChildrenLatex(sb, lim)
+			sb.WriteString("}")
+		}
+	case "bar": // 上划线 \overline{e}
+		sb.WriteString("\\overline{")
+		writeOptLatex(sb, n.child("e"))
+		sb.WriteString("}")
+	case "acc": // 重音符号 \hat{e} 等
+		acc := "\\hat"
+		if accPr := n.child("accPr"); accPr != nil {
+			if chr := accPr.child("chr"); chr != nil {
+				switch strings.Trim(chr.text, "\"") {
+				case "\u0303", "~":
+					acc = "\\tilde"
+				case "\u0307", ".":
+					acc = "\\dot"
+				case "\u0308", "\u00A8":
+					acc = "\\ddot"
+				case "\u20D7", "â":
+					acc = "\\vec"
+				}
+			}
+		}
+		sb.WriteString(acc + "{")
+		writeOptLatex(sb, n.child("e"))
+		sb.WriteString("}")
+	case "m": // 矩阵
+		sb.WriteString("\\begin{matrix}")
+		for _, row := range n.childrenOf("mr") {
+			cells := row.childrenOf("e")
+			for i, cell := range cells {
+				if i > 0 {
+					sb.WriteString(" & ")
+				}
+				writeChildrenLatex(sb, cell)
+			}
+			sb.WriteString(" \\\\ ")
+		}
+		sb.WriteString("\\end{matrix}")
+	case "eqArr": // 方程组
+		sb.WriteString("\\begin{array}{l}")
+		for _, e := range n.childrenOf("e") {
+			writeChildrenLatex(sb, e)
+			sb.WriteString(" \\\\ ")
+		}
+		sb.WriteString("\\end{array}")
+	case "box": // 包围框
+		sb.WriteString("\\boxed{")
+		writeOptLatex(sb, n.child("e"))
+		sb.WriteString("}")
+	case "borderBox":
+		sb.WriteString("\\boxed{")
+		writeOptLatex(sb, n.child("e"))
+		sb.WriteString("}")
+	case "groupChr": // 组字符（如 underbrace），直接输出内容
+		writeOptLatex(sb, n.child("e"))
+	default:
+		for _, c := range n.children {
+			writeNodeLatex(sb, c)
+		}
+	}
+}
+
+// writeChildrenLatex 输出节点全部子节点的 LaTeX。
+func writeChildrenLatex(sb *strings.Builder, n *ommlNode) {
+	for _, c := range n.children {
+		writeNodeLatex(sb, c)
+	}
+}
+
+// writeOptLatex 输出可空子节点的 LaTeX（节点为 nil 时输出空）。
+func writeOptLatex(sb *strings.Builder, n *ommlNode) {
+	if n == nil {
+		return
+	}
+	writeChildrenLatex(sb, n)
+}
+
+// latexOf 计算节点子树的 LaTeX（用于非空判断）。
+func latexOf(n *ommlNode) string {
+	var sb strings.Builder
+	writeChildrenLatex(&sb, n)
+	return sb.String()
+}
+
+// naryChrOf 读取 nary 的运算符字符，映射为 LaTeX 命令。
+func naryChrOf(n *ommlNode) string {
+	chr := "\u2211" // 默认 ∑
+	if pr := n.child("naryPr"); pr != nil {
+		if c := pr.child("chr"); c != nil {
+			chr = strings.Trim(c.text, "\"")
+		}
+	}
+	switch chr {
+	case "\u2211":
+		return "\\sum"
+	case "\u220F":
+		return "\\prod"
+	case "\u222B":
+		return "\\int"
+	case "\u222E":
+		return "\\oint"
+	case "\u22C2":
+		return "\\bigcap"
+	case "\u22C3":
+		return "\\bigcup"
+	case "\u22C0":
+		return "\\bigwedge"
+	case "\u22C1":
+		return "\\bigvee"
+	}
+	return "\\sum"
+}
+
+// ommlText 将 OMML 文本中的特殊字符映射为 LaTeX。
+// splitCJKText 把 OMML 文本里的连续 CJK 段切出来单独成 run（PPT 里公式对象
+// 常混入中文说明，它们不是公式 —— 留在 LaTeX 里 KaTeX 会报错/吞字）。
+// 返回交替的 (isCJK, text) 段；纯公式文本返回单段 false。
+func splitCJKText(s string) [][2]any {
+	var out [][2]any
+	buf := ""
+	bufCJK := false
+	flush := func() {
+		if buf != "" {
+			out = append(out, [2]any{bufCJK, buf})
+			buf = ""
+		}
+	}
+	for _, r := range s {
+		cjk := r >= 0x4E00 && r <= 0x9FFF || r >= 0x3000 && r <= 0x303F || r >= 0xFF00 && r <= 0xFF60
+		if cjk != bufCJK && buf != "" {
+			flush()
+		}
+		bufCJK = cjk
+		buf += string(r)
+	}
+	flush()
+	if len(out) == 0 {
+		out = append(out, [2]any{false, s})
+	}
+	return out
+}
+
+func ommlTextOrig(s string) string {
+	repl := map[string]string{
+		"∑": "\\sum ", "∫": "\\int ", "∏": "\\prod ", "√": "\\sqrt ",
+		"α": "\\alpha ", "β": "\\beta ", "γ": "\\gamma ", "δ": "\\delta ",
+		"θ": "\\theta ", "λ": "\\lambda ", "μ": "\\mu ", "π": "\\pi ",
+		"σ": "\\sigma ", "φ": "\\phi ", "ω": "\\omega ", "∞": "\\infty ",
+		"≤": "\\le ", "≥": "\\ge ", "≠": "\\ne ", "≈": "\\approx ",
+		"×": "\\times ", "÷": "\\div ", "±": "\\pm ", "→": "\\to ",
+		"∈": "\\in ", "∀": "\\forall ", "∃": "\\exists ", "∇": "\\nabla ",
+	}
+	for k, v := range repl {
+		s = strings.ReplaceAll(s, k, v)
+	}
+	return s
+}
+
+// ommlText 把希腊/算子符号替换为带尾随空格的 LaTeX 命令，避免 \betae 类粘连
+// （KaTeX 会把 \betae 当未定义命令整段标红）。命令后空格在公式模式下被忽略。
+func ommlText(s string) string {
+	s = ommlTextOrig(s)
+	var b strings.Builder
+	runes := []rune(s)
+	for i, r := range runes {
+		b.WriteRune(r)
+		if r == '\\' && i+1 < len(runes) {
+			// 命令名后（字母串）若紧跟字母，补空格分隔
+			j := i + 1
+			for j < len(runes) && ((runes[j] >= 'a' && runes[j] <= 'z') || (runes[j] >= 'A' && runes[j] <= 'Z')) {
+				j++
+			}
+			if j > i+1 && j < len(runes) && ((runes[j] >= 'a' && runes[j] <= 'z') || (runes[j] >= 'A' && runes[j] <= 'Z')) {
+				b.WriteByte(' ')
+			}
+		}
+	}
+	return b.String()
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
 }

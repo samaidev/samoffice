@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useI18n } from '../../i18n'
 import { PrintDialog, PAPER_SIZES } from '../../components/PrintDialog'
+import { vendorUrl } from '../../lib/urls'
 
 // 声明全局 pdfjsLib (通过 vendor/pdf.min.js 加载)
 declare global {
@@ -39,17 +40,17 @@ export function PdfViewer({ initialUrl, pdfOpenSignal }: PdfViewerProps) {
   const ensurePdfLib = useCallback(async () => {
     if (window.pdfjsLib) {
       if (!window.pdfjsLib._workerSet) {
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js'
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = vendorUrl('pdf.worker.min.js')
         window.pdfjsLib._workerSet = true
       }
       return window.pdfjsLib
     }
     return new Promise<any>((resolve, reject) => {
       const script = document.createElement('script')
-      script.src = '/vendor/pdf.min.js'
+      script.src = vendorUrl('pdf.min.js')
       script.onload = () => {
         if (window.pdfjsLib) {
-          window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js'
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = vendorUrl('pdf.worker.min.js')
           window.pdfjsLib._workerSet = true
           resolve(window.pdfjsLib)
         } else {

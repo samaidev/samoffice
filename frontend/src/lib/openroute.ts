@@ -26,10 +26,25 @@ export interface SlideRun {
   // round73：删除线 + 字符间距（选定文字格式）
   strike?: boolean
   spc?: number
+  sub?: boolean
+  sup?: boolean
+  math?: string // round80：公式 LaTeX（Word 引擎 OMML→LaTeX，前端 KaTeX 渲染）
 }
 
 export interface SlidePara {
   align?: string // l|c|r
+  marL?: number // 段落左缩进（EMU）
+  indent?: number // 首行缩进 EMU（负=悬挂）
+  hasIndent?: boolean
+  masterMarL?: number
+  masterIndent?: number
+  hasMasterIndent?: boolean
+  lineHeight?: number // 段落行距倍数（spcPct）
+  spaceBeforePct?: number
+  spaceBeforePt?: number
+  hasSpaceBefore?: boolean
+  masterSpcBefPct?: number
+  masterSpcBefPt?: number
   runs?: SlideRun[]
 }
 
@@ -53,6 +68,15 @@ export interface SlideShape {
   lineColor?: string // 形状边框色（a:ln）
   lineWpt?: number // 边框宽（磅）
   gradient?: string // 渐变 "RRGGBB,RRGGBB"
+  fillAlpha?: number // 填充不透明度百分比（缺省/100 = 不透明）
+  fillNone?: boolean // 显式无填充（a:noFill / a:alpha=0）
+  path?: string // 自由曲线 custGeom（SVG d，坐标基于 pathW×pathH）
+  pathW?: number
+  pathH?: number
+  pathStroke?: number // 路径描边宽（与 pathW 同尺度的局部单位）
+  padL?: number // 文字左内边距（EMU，来自 a:bodyPr/@lIns）
+  gradAlpha?: string // 渐变停止点不透明度 "a1,a2"（百分比）
+  lineAlpha?: number // 描边不透明度百分比
   shadow?: boolean // 外阴影
   glow?: boolean // 发光
   glowColor?: string // 发光色
@@ -198,6 +222,15 @@ export function rawBlocksToSlides(doc: any): SlideData[] | null {
             lineColor: typeof s.lineColor === 'string' ? s.lineColor : undefined,
             lineWpt: typeof s.lineWpt === 'number' ? s.lineWpt : undefined,
             gradient: typeof s.gradient === 'string' ? s.gradient : undefined,
+            fillAlpha: typeof s.fillAlpha === 'number' ? s.fillAlpha : undefined,
+            fillNone: !!s.fillNone,
+            path: typeof s.path === 'string' ? s.path : undefined,
+            pathW: typeof s.pathW === 'number' ? s.pathW : undefined,
+            pathH: typeof s.pathH === 'number' ? s.pathH : undefined,
+            pathStroke: typeof s.pathStroke === 'number' ? s.pathStroke : undefined,
+            padL: typeof s.padL === 'number' ? s.padL : undefined,
+            gradAlpha: typeof s.gradAlpha === 'string' ? s.gradAlpha : undefined,
+            lineAlpha: typeof s.lineAlpha === 'number' ? s.lineAlpha : undefined,
             shadow: !!s.shadow,
             glow: !!s.glow,
             glowColor: typeof s.glowColor === 'string' ? s.glowColor : undefined,
@@ -211,6 +244,18 @@ export function rawBlocksToSlides(doc: any): SlideData[] | null {
             paras: Array.isArray(s.paras)
               ? s.paras.map((p: any) => ({
                   align: typeof p?.align === 'string' ? p.align : undefined,
+                  marL: typeof p?.marL === 'number' ? p.marL : undefined,
+                  indent: typeof p?.indent === 'number' ? p.indent : undefined,
+                  hasIndent: !!p?.hasIndent,
+                  masterMarL: typeof p?.masterMarL === 'number' ? p.masterMarL : undefined,
+                  masterIndent: typeof p?.masterIndent === 'number' ? p.masterIndent : undefined,
+                  hasMasterIndent: !!p?.hasMasterIndent,
+                  lineHeight: typeof p?.lineHeight === 'number' ? p.lineHeight : undefined,
+                  spaceBeforePct: typeof p?.spaceBeforePct === 'number' ? p.spaceBeforePct : undefined,
+                  spaceBeforePt: typeof p?.spaceBeforePt === 'number' ? p.spaceBeforePt : undefined,
+                  hasSpaceBefore: !!p?.hasSpaceBefore,
+                  masterSpcBefPct: typeof p?.masterSpcBefPct === 'number' ? p.masterSpcBefPct : undefined,
+                  masterSpcBefPt: typeof p?.masterSpcBefPt === 'number' ? p.masterSpcBefPt : undefined,
                   // round58：段落级项目符号（母版样式继承的橙色圆点）
                   bullet: !!p?.bullet,
                   bulletChar: typeof p?.bulletChar === 'string' ? p.bulletChar : undefined,
@@ -225,6 +270,11 @@ export function rawBlocksToSlides(doc: any): SlideData[] | null {
                         italic: !!r?.italic,
                         underline: !!r?.underline,
                         font: typeof r?.font === 'string' ? r.font : undefined,
+                        strike: !!r?.strike,
+                        spc: typeof r?.spc === 'number' ? r.spc : undefined,
+                        sub: !!r?.sub,
+                        sup: !!r?.sup,
+                        math: typeof r?.math === 'string' && r.math ? r.math : undefined,
                       }))
                     : [],
                 }))

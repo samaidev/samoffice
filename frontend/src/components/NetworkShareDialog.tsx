@@ -85,6 +85,15 @@ export default function NetworkShareDialog({ open, onClose, onCopy, onToast }: P
     onToast(ok ? t('app.apiCopied') : t('app.apiCopyFailed'))
   }
 
+  // 智能体入口：健康检查返回指南，文档页最前面也是指南。
+  const baseUrl = (info.url || '').replace(/\/+$/, '')
+  const agentHealthUrl = baseUrl ? `${baseUrl}/api/health?token=${info.token}` : ''
+  const agentDocUrl = baseUrl ? `${baseUrl}/api/SamOffice-API.md?token=${info.token}` : ''
+  const copyAgent = async (text: string) => {
+    const ok = await onCopy(text)
+    onToast(ok ? t('app.apiCopied') : t('app.apiCopyFailed'))
+  }
+
   const regenerate = async () => {
     const api = tunnelAPI()
     if (!api?.TunnelRegenerateToken) return
@@ -213,6 +222,39 @@ export default function NetworkShareDialog({ open, onClose, onCopy, onToast }: P
                   </div>
                   <div className="text-xs mt-2 text-center" style={{ color: 'var(--color-text-muted)' }}>{t('app.netQrHint')}</div>
 
+                  {/* 智能体指南入口：发给智能体时优先用这个，它打开先看到 API 指南；真人打开 authURL 仍进编辑器。 */}
+                  <div className="mt-4 text-xs font-medium mb-1.5" style={{ color: 'var(--color-text-secondary)' }}>{t('app.netAgentGuide')}</div>
+                  <div className="flex items-stretch gap-2">
+                    <code
+                      className="flex-1 min-w-0 text-xs px-2.5 py-2 rounded-md"
+                      data-testid="net-share-agent-doc"
+                      style={{ background: 'var(--color-bg-alt)', color: 'var(--color-text)', wordBreak: 'break-all', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', userSelect: 'text' }}
+                    >{agentDocUrl}</code>
+                    <button
+                      onClick={() => void copyAgent(agentDocUrl)}
+                      data-testid="net-share-copy-agent-doc"
+                      className="px-3 text-xs font-semibold rounded-md flex-shrink-0 transition-all"
+                      style={{ background: 'var(--color-primary)', color: '#fff' }}
+                    >{t('app.apiCopy')}</button>
+                  </div>
+                  <div className="flex items-stretch gap-2 mt-2">
+                    <code
+                      className="flex-1 min-w-0 text-xs px-2.5 py-2 rounded-md"
+                      data-testid="net-share-agent-health"
+                      style={{ background: 'var(--color-bg-alt)', color: 'var(--color-text)', wordBreak: 'break-all', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', userSelect: 'text' }}
+                    >{agentHealthUrl}</code>
+                    <button
+                      onClick={() => void copyAgent(agentHealthUrl)}
+                      data-testid="net-share-copy-agent-health"
+                      className="px-3 text-xs font-semibold rounded-md flex-shrink-0 transition-all"
+                      style={{ background: 'var(--color-primary)', color: '#fff' }}
+                    >{t('app.apiCopy')}</button>
+                  </div>
+                  <div className="text-xs mt-1.5" style={{ color: 'var(--color-text-muted)' }}>{t('app.netAgentHealth')}</div>
+
+                  <div className="mt-3 text-xs px-3 py-2 rounded-md" style={{ background: 'var(--color-bg-alt)', color: 'var(--color-text-secondary)', lineHeight: 1.6 }}>
+                    {t('app.netAgentGuideHint')}
+                  </div>
                   <div className="mt-3 text-xs px-3 py-2 rounded-md" style={{ background: 'var(--color-bg-alt)', color: 'var(--color-text-secondary)', lineHeight: 1.6 }}>
                     {t('app.netHint')}
                   </div>

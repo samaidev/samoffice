@@ -10,6 +10,7 @@ import { SlideEditor } from './editors/slide/SlideEditor'
 import { MarkdownHtmlEditor } from './editors/markdown/MarkdownHtmlEditor'
 import { PdfViewer } from './editors/pdf/PdfViewer'
 import { AboutPage } from './components/AboutPage'
+import { appBase } from './lib/urls'
 import { useI18n } from './i18n'
 import { usePopupAutoFlip } from './hooks/usePopupAutoFlip'
 import { Dropdown } from './components/Dropdown'
@@ -813,7 +814,8 @@ ${t('sample.md.more')}
         }
       } catch {}
     }
-    return ''
+    // 普通浏览器/网关模式：用页面所在目录（相对），支持 /<key>/ 子路径挂载
+    return appBase()
   }
 
   // === API 文档按钮：拉取 SamOffice-API.md，自动复制到剪贴板并弹窗展示 ===
@@ -1867,7 +1869,7 @@ ${t('sample.md.more')}
       >
         {/* LOGO + 名称 */}
         <div className="font-bold text-sm sm:text-base flex items-center gap-1.5 flex-shrink-0 py-2 pl-1">
-          <img src="/logo64.png" alt="SamOffice" className="w-7 h-7 rounded-lg flex-shrink-0" style={{ boxShadow: '0 1px 4px rgba(0,0,0,0.25)' }} draggable={false} />
+          <img src="logo64.png" alt="SamOffice" className="w-7 h-7 rounded-lg flex-shrink-0" style={{ boxShadow: '0 1px 4px rgba(0,0,0,0.25)' }} draggable={false} />
           <span className="hidden sm:inline tracking-tight">SamOffice</span>
         </div>
 

@@ -4,10 +4,13 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"embed"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -707,7 +710,8 @@ func (a *App) startHTTPServer() {
 		a.share.Register(r)
 	}
 	h := api.New(a.registry, a.dictMgr)
-	h.Register(r)
+	// 桌面版给智能体指南带上隧道 token：/api/health 和 /api/SamOffice-API.md 的响应最前面就是指南，真人打开根路径仍进编辑器。
+	h.RegisterWithToken(r, a.agentToken)
 	r.GET("/api/doc/local", h.LocalFileOpen)
 	// officelib：智能体直创 API（/api/lib/doc|xls|ppt|pdf/create 与 print），
 	// 与前端"API"按钮的文档（frontend/public/SamOffice-API.md）保持一致。
@@ -733,6 +737,12 @@ func (a *App) startHTTPServer() {
 			}
 			if f, oerr := distFS.Open(name); oerr == nil {
 				f.Close()
+				// 公网隧道（aitun）会截断大响应体：首页 JS 之前是单个 1.27MB，
+				// 浏览器只拿到前半段 → "SyntaxError: Unexpected end of input"。
+				// 文字资源按 gzip 发送（JS 1.27MB → 约 300KB），远低于截断阈值。
+				if serveGzipAsset(c, distFS, name) {
+					return
+				}
 				fileServer.ServeHTTP(c.Writer, c.Request)
 				return
 			}
@@ -763,6 +773,76 @@ func (a *App) startHTTPServer() {
 			a.tunnel.RestartIfEnabled(a.httpPort)
 		}()
 	}
+}
+
+// 可压缩的静态资源扩展名 → Content-Type。
+var gzipAssetTypes = map[string]string{
+	".js":    "text/javascript; charset=utf-8",
+	".css":   "text/css; charset=utf-8",
+	".html":  "text/html; charset=utf-8",
+	".json":  "application/json",
+	".svg":   "image/svg+xml",
+	".md":    "text/markdown; charset=utf-8",
+	".txt":   "text/plain; charset=utf-8",
+	".woff2": "font/woff2",
+	".ttf":   "font/ttf",
+}
+
+// gzipAssetCache 缓存压缩结果（内嵌资源在同一次构建内不会变）。
+var gzipAssetCache sync.Map // name -> []byte
+
+// serveGzipAsset 把可压缩的静态资源 gzip 后直接写出；成功返回 true。
+func serveGzipAsset(c *gin.Context, distFS fs.FS, name string) bool {
+	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+		return false
+	}
+	if !strings.Contains(c.Request.Header.Get("Accept-Encoding"), "gzip") {
+		return false
+	}
+	ctype, ok := gzipAssetTypes[strings.ToLower(filepath.Ext(name))]
+	if !ok {
+		return false
+	}
+	var body []byte
+	if v, hit := gzipAssetCache.Load(name); hit {
+		body = v.([]byte)
+	} else {
+		f, err := distFS.Open(name)
+		if err != nil {
+			return false
+		}
+		raw, rerr := io.ReadAll(f)
+		f.Close()
+		if rerr != nil || len(raw) < 2048 {
+			return false // 小文件不值得压缩，交给 FileServer
+		}
+		var buf bytes.Buffer
+		zw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if _, werr := zw.Write(raw); werr != nil {
+			return false
+		}
+		if cerr := zw.Close(); cerr != nil {
+			return false
+		}
+		body = buf.Bytes()
+		gzipAssetCache.Store(name, body)
+	}
+	h := c.Writer.Header()
+	h.Set("Content-Type", ctype)
+	h.Set("Content-Encoding", "gzip")
+	h.Set("Vary", "Accept-Encoding")
+	h.Set("Content-Length", fmt.Sprint(len(body)))
+	if strings.Contains(name, "/assets/") {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		h.Set("Cache-Control", "no-cache")
+	}
+	c.Status(http.StatusOK)
+	if c.Request.Method == http.MethodHead {
+		return true
+	}
+	_, _ = c.Writer.Write(body)
+	return true
 }
 
 func main() {

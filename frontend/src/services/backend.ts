@@ -1,5 +1,6 @@
 import type { Backend, BackendMode, Document, SpellError, Candidate, Warning } from '../types/udm'
 import { WasmBackend } from './wasmBackend'
+import { appBase } from '../lib/urls'
 
 // 检测是否在 Wails 本地环境
 declare global {
@@ -32,7 +33,7 @@ export class RemoteBackend implements Backend {
   mode: BackendMode = 'remote'
   baseUrl: string
 
-  constructor(baseUrl: string = '') {
+  constructor(baseUrl: string = appBase()) {
     this.baseUrl = baseUrl
   }
 

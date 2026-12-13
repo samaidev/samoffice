@@ -68,13 +68,13 @@ func TestRichParasRoundTrip(t *testing.T) {
 		t.Fatalf("slide1.xml missing")
 	}
 	for _, frag := range []string{
-		` i="1"`,            // 斜体
-		` u="sng"`,           // 下划线
-		` strike="sngStrike"`, // 删除线
-		` spc="200"`,         // 字符间距 2pt
-		` spc="300"`,         // 字符间距 3pt
+		` i="1"`,                   // 斜体
+		` u="sng"`,                 // 下划线
+		` strike="sngStrike"`,      // 删除线
+		` spc="200"`,               // 字符间距 2pt
+		` spc="300"`,               // 字符间距 3pt
 		`<a:latin typeface="黑体"/>`, // run 级字体
-		` b="1"`,            // run 级加粗
+		` b="1"`,                   // run 级加粗
 	} {
 		if !strings.Contains(slideXML, frag) {
 			t.Errorf("slide1.xml missing fragment: %s", frag)

@@ -34,23 +34,30 @@ func New(parsers *parser.Registry, dictMgr *dict.Manager) *Handler {
         return &Handler{Parsers: parsers, Dict: dictMgr}
 }
 
-// Register 注册所有路由
+// Register 注册所有路由（无 token 版，供独立服务模式用）。
 func (h *Handler) Register(r *gin.Engine) {
-        r.GET("/api/health", h.health)
-        r.POST("/api/doc/open", h.openDocument)
-        r.GET("/api/xlsx/read", h.readXLSXFile)
-        r.POST("/api/doc/save", h.saveDocument)
-        r.POST("/api/doc/export-pdf", h.exportPDF)
-        // pptx 导出：接收幻灯片 JSON（与桌面版 WritePPTX binding 同一契约），
-        // 内存生成 .pptx 字节返回（远程/浏览器模式下载）
-        r.POST("/api/pptx/save", h.savePPTX)
-        r.GET("/api/dict/check", h.spellCheck)
-        r.POST("/api/dict/learn", h.learnWord)
-        r.GET("/api/dict/suggest", h.suggest)
+	h.RegisterWithToken(r, nil)
 }
 
-func (h *Handler) health(c *gin.Context) {
-        c.JSON(http.StatusOK, gin.H{"status": "ok"})
+// RegisterWithToken 注册所有路由，并用 tokenFunc 给智能体指南拼真实 URL。
+// 桌面版传隧道 token 的函数；独立服务版传 nil（指南里 token 为空）。
+// 同名路由 /api/health 和 /api/SamOffice-API.md 只在这里注册一次。
+func (h *Handler) RegisterWithToken(r *gin.Engine, tokenFunc func() string) {
+	if tokenFunc == nil {
+		tokenFunc = func() string { return "" }
+	}
+	r.GET("/api/health", HealthWithGuide(tokenFunc))
+	RegisterAPIDocWithBase(r, tokenFunc)
+	r.POST("/api/doc/open", h.openDocument)
+	r.GET("/api/xlsx/read", h.readXLSXFile)
+	r.POST("/api/doc/save", h.saveDocument)
+	r.POST("/api/doc/export-pdf", h.exportPDF)
+	// pptx 导出：接收幻灯片 JSON（与桌面版 WritePPTX binding 同一契约），
+	// 内存生成 .pptx 字节返回（远程/浏览器模式下载）
+	r.POST("/api/pptx/save", h.savePPTX)
+	r.GET("/api/dict/check", h.spellCheck)
+	r.POST("/api/dict/learn", h.learnWord)
+	r.GET("/api/dict/suggest", h.suggest)
 }
 
 // readXLSXFile 用原生 xlsx 读取器返回 JSON（与桌面版 ReadXLSX binding 完全一致，

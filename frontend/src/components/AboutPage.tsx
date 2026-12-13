@@ -11,7 +11,7 @@ export function AboutPage() {
         {/* Hero */}
         <div className="text-center mb-12">
           <img
-            src="/logo.png"
+            src="logo.png"
             alt="SamOffice Logo"
             className="w-20 h-20 rounded-2xl mx-auto mb-4"
             style={{ boxShadow: '0 6px 20px rgba(217, 119, 87, 0.35)' }}
