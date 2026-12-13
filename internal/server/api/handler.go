@@ -58,6 +58,8 @@ func (h *Handler) RegisterWithToken(r *gin.Engine, tokenFunc func() string) {
 	r.GET("/api/dict/check", h.spellCheck)
 	r.POST("/api/dict/learn", h.learnWord)
 	r.GET("/api/dict/suggest", h.suggest)
+	// 本机文件保存/读取/删除（远程智能体经隧道写盘用，与桌面 Wails 绑定同一写入器）
+	h.RegisterFS(r)
 }
 
 // readXLSXFile 用原生 xlsx 读取器返回 JSON（与桌面版 ReadXLSX binding 完全一致，

@@ -3,7 +3,7 @@
 > SamOffice 是 Go + Web 技术栈的跨平台办公套件，支持 **Word(.docx/.doc)、Excel(.xlsx/.xls/.csv)、PowerPoint(.pptx/.ppt)、PDF、Markdown、HTML** 等格式。
 > 本文档包含 SamOffice 的**全部 API 接口**。把本文档提供给智能体（AI Agent），智能体即可直接**创建、编辑、保存、打开** SamOffice 支持的各种文档格式。
 >
-> 文档版本：v0.8.31 ｜ 本机直连无需鉴权；经 aitun 公网隧道访问时必须带 `?token=<token>`（见[第 1 节](#1-api-地址发现)）。
+> 文档版本：v0.8.34+fs ｜ 本机直连无需鉴权；经 aitun 公网隧道访问时必须带 `?token=<token>`（见[第 1 节](#1-api-地址发现)）。
 > 线上可直接拉取这份文档：`GET {BASE}/api/SamOffice-API.md?token=<token>`。
 
 ## 目录
@@ -16,7 +16,7 @@
    - [打印 API（返回打印就绪 PDF）](#35-打印-api返回打印就绪-pdf)
    - [获取官方 JSON 示例](#36-获取官方-json-示例)
 4. [打开 / 解析文档（→ UDM）](#4-打开--解析文档-udm)
-5. [保存 / 导出文档（UDM → 文件）](#5-保存--导出文档udm--文件)
+5. [保存 / 导出文档（UDM → 文件）](#5-保存--导出文档udm--文件) ｜ [本机文件系统 API（保存/删除）](#55-本机文件系统-apiapifs保存到磁盘--删除)
 6. [Excel 原生读写（完整格式）](#6-excel-原生读写完整格式)
 7. [UDM 统一文档模型（JSON Schema）](#7-udm-统一文档模型json-schema)
 8. [拼写检查 / 词典](#8-拼写检查--词典)
@@ -363,6 +363,61 @@ Content-Type: application/json
 
 > **编辑已有文档的标准流程**：`/api/doc/open`（或 `/api/doc/local`）拿到 UDM → 程序化修改 `blocks` → `/api/doc/save` 导出 docx（或 `/api/doc/export-pdf` 导出 PDF）→ 把响应字节写入目标路径。
 > 幻灯片：打开 pptx 得到 slides → 修改 shapes/文本 → `/api/pptx/save` 导出 `.pptx`。
+> **远程（经隧道）直接写盘**：上面这些接口只返回字节流；要把文件真正保存/删除到运行 SamOffice 的这台电脑上，用第 5.5 节的 `/api/fs/*`。
+
+### 5.5 本机文件系统 API（/api/fs/\*，保存到磁盘 / 删除）
+
+经 aitun 隧道访问的远程智能体用这组接口直接在这台电脑上**保存、读取、列目录、删除**文件（鉴权同其余 API：公网必须带 token）。与桌面版 Wails 绑定共用同一套渲染/写入器，格式保真一致。
+
+#### 保存到磁盘
+
+```http
+POST {BASE}/api/fs/save?token=…
+Content-Type: application/json
+```
+
+```json
+{
+  "path": "~/Desktop/报告.docx",     // 目标路径，支持 ~；相对路径按应用工作目录解析
+  "format": "docx",                  // 可省略，缺省按 path 扩展名推断
+  "content": { ...UDM JSON... },     // 三选一：content / document / data
+  "mkdirAll": true                   // 可选：父目录不存在时自动创建
+}
+```
+
+内容来源三选一（优先级 data > content > document）：
+
+| 字段 | 适用 | 说明 |
+|---|---|---|
+| `content` | 全部文本/文档格式 | UDM JSON（docx/doc/wps/pdf）、Excel JSON（xlsx，同 6.1 响应结构）、幻灯片 JSON（pptx，同 5.3）、或纯字符串（md/html/txt/csv） |
+| `document` | Word/PDF | 等价 `content` 传 UDM，方便与 `/api/doc/save` 请求体同构 |
+| `data` | 任意二进制 | base64 字节（如把 `/api/doc/save` 的响应原样存盘，或 PDF/图片），支持 `data:...;base64,` 前缀 |
+
+`format` 与写入器对应：`docx`/`doc`/`wps` → UDM 渲染；`pdf` → UDM 渲染 PDF；`xlsx` → Excel 原生写入（保留格式/合并）；`pptx` → 幻灯片写入；`md`/`html`/`txt`/`csv`/`json` → 原文写盘；其它扩展名配 `data` 原样字节写盘。
+
+响应：`{"status":"ok","path":"/绝对路径","bytes":12345}`。
+
+示例——把共享会话当前文档存到桌面：
+
+```bash
+# 1) 读当前共享文档（UDM）
+curl "{BASE}/api/shared/session?token=$TOKEN" | jq .content > /tmp/doc.json
+# 2) 渲染并写盘
+curl -X POST "{BASE}/api/fs/save?token=$TOKEN" -H "Content-Type: application/json" \
+  -d "$(jq -n --slurpfile c /tmp/doc.json '{path:"~/Desktop/当前文档.docx",format:"docx",content:$c[0],mkdirAll:true}')"
+```
+
+#### 读取 / 列目录 / 删除 / 建目录
+
+```http
+GET    {BASE}/api/fs/read?path=~/Desktop/报告.docx&token=…   # → {path,size,data(base64)}
+GET    {BASE}/api/fs/list?path=~/Desktop&token=…             # → {path,entries:[{name,isDir,size,modTime}]}；path 缺省为主目录
+DELETE {BASE}/api/fs/delete?path=~/Desktop/旧稿.docx&token=… # 删除文件；目录需 &recursive=true 才递归删
+POST   {BASE}/api/fs/delete?token=…                          # 等价 POST {path,recursive}（客户端不便发 DELETE 时用）
+POST   {BASE}/api/fs/mkdir?token=…                           # {path:"~/Desktop/新文件夹"}，含父目录
+```
+
+删除响应：`{"status":"ok","deleted":"/绝对路径"}`。安全护栏：根目录、用户主目录及系统目录（/Applications、/System 等）拒绝删除；非空目录不带 `recursive=true` 会报错而不是误删。
 
 ## 6. Excel 原生读写（完整格式）
 
@@ -391,7 +446,7 @@ GET {BASE}/api/xlsx/read?path=C:/docs/表格.xlsx
 
 ### 6.2 写入
 
-桌面版经 Wails 绑定 `WriteXLSX(path, jsonStr)`（见第 9 节）；服务端模式可用 `/api/doc/save` 之外，配合上传与下载完成。
+桌面版经 Wails 绑定 `WriteXLSX(path, jsonStr)`（见第 9 节）；HTTP 方式（含远程隧道）用 `POST /api/fs/save`，`{"path":"~/Desktop/表格.xlsx","content":{sheets:[…]}}`（见 5.5 节），与桌面绑定同一写入器，保留格式与合并。
 
 ## 7. UDM 统一文档模型（JSON Schema）
 
@@ -508,7 +563,8 @@ samoffice-server --addr 127.0.0.1:8080 --data ./samoffice-data --static ./fronte
 ```text
 1. POST {BASE}/api/doc/open 上传文件（或 GET /api/doc/local?path=...）→ 得到 UDM JSON
 2. 程序化修改 document.blocks（增删段落/改文字/调样式，schema 见第 7 节）
-3. POST {BASE}/api/doc/save → 保存响应为 .docx；或 POST /api/doc/export-pdf → .pdf
+3. POST {BASE}/api/fs/save {path,format:"docx",content:UDM} → 直接写盘（远程也可用）
+   或 POST /api/doc/save → 拿 .docx 字节流自己存；/api/doc/export-pdf → .pdf
 4. （可选）pending_open.txt 打开给用户
 ```
 
@@ -517,7 +573,7 @@ samoffice-server --addr 127.0.0.1:8080 --data ./samoffice-data --static ./fronte
 ```text
 1. GET {BASE}/api/xlsx/read?path=... 读全格式表格 JSON
 2. 处理 cells / merged 数据
-3. 桌面版：WriteXLSX 写回；服务模式：改 UDM 后 /api/doc/save
+3. POST {BASE}/api/fs/save {path,format:"xlsx",content:{sheets:[…]}} 写回（桌面/远程通用）
 ```
 
 **D. 直接打印**
