@@ -4,7 +4,7 @@
   本页是 SamOffice 的浏览器界面，不是 API 入口。
   智能体请先调 GET {base}/api/health?token={token}（本机直连不用 token），
   再拉 GET {base}/api/SamOffice-API.md?token={token} 读完整接口文档，
-  然后用 POST {base}/api/lib/doc/create 等接口创建文档。
+  然后用 POST {base}/api/shared/session 写共用文档（kind=docx/xlsx/pptx/md/html/pdf），真人界面会自动打开，千万不要返回二进制文件。写完后真人的修改用 GET {base}/api/shared/session 读回。
   {base} = 你请求本页面用的基地址，如 https://aitun.cc/XYZ123
   {token} = 你打开 URL 时带的 ?token= 值
   快速验证: curl "{base}/api/health?token={token}".

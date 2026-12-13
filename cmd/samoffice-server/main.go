@@ -30,6 +30,7 @@ import (
 	"github.com/zai/samoffice/internal/officelib"
 	"github.com/zai/samoffice/internal/parser"
 	"github.com/zai/samoffice/internal/server/api"
+	"github.com/zai/samoffice/internal/sharedoc"
 )
 
 func main() {
@@ -76,6 +77,9 @@ func main() {
 	// officelib：智能体直创 API（/api/lib/doc|xls|ppt|pdf/create 与 print），
 	// 与桌面版内嵌 HTTP 服务保持一致，API 文档见 frontend/public/SamOffice-API.md。
 	officelib.Register(r)
+	shared := sharedoc.New(dir)
+	shared.Register(r, func(c *gin.Context) string { return api.RequestBase(c) }, nil)
+	r.GET("/api/shared/status", shared.StatusHandler())
 
 	if static != "" {
 		fileServer := http.FileServer(http.Dir(static))

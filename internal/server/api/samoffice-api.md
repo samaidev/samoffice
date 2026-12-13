@@ -8,6 +8,7 @@
 
 ## 目录
 
+0. [人机共用会话（推荐）](#0-人机共用会话推荐智能体先看这里)
 1. [API 地址发现](#1-api-地址发现)
 2. [健康检查](#2-健康检查)
 3. [智能体直创 API（/api/lib/\*）](#3-智能体直创-apiapilib)
@@ -25,6 +26,31 @@
 12. [智能体典型工作流](#12-智能体典型工作流)
 
 ---
+
+## 0. 人机共用会话（推荐，智能体先看这里）
+
+你和真人看的是**同一份文档**，同一个界面。不要下载文件，不要把二进制返回给真人。
+
+```http
+GET  {BASE}/api/shared/status?token=…     # 先看真人是否在线（human_online）、当前在哪份文档
+POST {BASE}/api/shared/session?token=…    # 写：{kind,title,content,updated_by?}
+GET  {BASE}/api/shared/session?token=…    # 读真人最新改动；带 ?since=<上次version> 版本没变就只回版本号
+PUT  {BASE}/api/shared/session?token=…    # 同上（界面每2秒自动用这个推真人的修改）
+POST {BASE}/api/shared/heartbeat?token=…  # 界面专用轮询：报到 + 拉新版（真人不用调）
+```
+
+| kind | content 格式 | 界面打开到 |
+|---|---|---|
+| `docx` | UDM JSON（见第 7 节），或 `{title, elements:[{type,text/level/runs/items/rows...}]}` 简写（同 3.1 节 DocSpec 的 elements） | Word 编辑器 |
+| `xlsx` | `{sheets:[{name, cells:{"A1":{value,bold,...} 或 "行-列":{...}}, colWidths, freeze}]}`，也可传 `[{name,headers,rows}]` 简写（同 3.2 节 XlsSpec） | 表格编辑器 |
+| `pptx` | `{pageW,pageH,slides:[{title,content/bullets,bg,shapes,...}]}`（同 3.3 节 PptSpec，shapes 是 SlideShape 数组，EMU 坐标） | 演示编辑器 |
+| `md` | 纯文本字符串 | Markdown 编辑器 |
+| `html` | 纯文本字符串 | HTML 编辑器 |
+| `pdf` | base64 编码的 PDF 字节（几百 KB 以内），界面只显示不编辑 | PDF 查看器 |
+
+写完文档后，真人界面**每 2 秒**自动打开新版本。真人在界面里改完，界面自动推回（`updated_by:"user"`），你 GET 后读到的就是真人改过的最新内容。人机同屏，不经过下载。
+
+> 旧接口 `/api/lib/doc|xls|ppt|pdf/create` 仍然可用，但它们返回二进制文件，真人在你电脑上看不到。新工作流请用本节。
 
 ## 1. API 地址发现
 
@@ -472,9 +498,9 @@ samoffice-server --addr 127.0.0.1:8080 --data ./samoffice-data --static ./fronte
 **A. 从零创建文档（最快）**
 
 ```text
-1. POST {BASE}/api/lib/doc/create  （或 xls / ppt / pdf）+ JSON 描述
-2. 把响应字节流保存为文件（如 report.docx）
-3. （可选）把文件路径追加到 %LOCALAPPDATA%\samoffice\pending_open.txt → 桌面版自动打开
+1. POST {BASE}/api/shared/session + JSON（见第 0 节）→ 写进共用文档
+2. 真人界面每 2 秒自动打开新版本并显示——你不用下载、不用发文件
+3. 需要读真人后续修改时 GET {BASE}/api/shared/session（带 ?since= 省流量）
 ```
 
 **B. 编辑已有文档**

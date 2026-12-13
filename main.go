@@ -38,6 +38,7 @@ import (
 	"github.com/zai/samoffice/internal/parser/xlsx"
 	"github.com/zai/samoffice/internal/server/api"
 	"github.com/zai/samoffice/internal/share"
+	"github.com/zai/samoffice/internal/sharedoc"
 	"github.com/zai/samoffice/internal/tunnel"
 	"go.uber.org/zap"
 )
@@ -56,7 +57,9 @@ type App struct {
 	// tunnel 管理 aitun.cc 公网代理（状态持久化 + 公网请求 token 校验）
 	tunnel *tunnel.Manager
 	// share 保存按文档的只读/可编辑分享快照（经隧道暴露为网页）
-	share       *share.Registry
+	share *share.Registry
+	// sharedoc 是人机共用的当前文档：智能体写它，真人界面每 2 秒同步打开。
+	sharedoc    *sharedoc.Registry
 	startupArgs []string
 	// startupMu 守护 startupArgs / externalOpen / frontendReady：macOS 的 OnFileOpen
 	// 可能在前端挂载前触发，需加锁避免数据竞争。
@@ -353,7 +356,8 @@ func NewApp() *App {
 		userStore: userStore,
 		logger:    logger,
 		tunnel:    tunnel.New(dataDir),
-		share:     share.New(dataDir), // 分享快照持久化到 ~/.samoffice/shares.json，重启后旧链接仍可用
+		share:     share.New(dataDir),
+		sharedoc:  sharedoc.New(dataDir), // 分享快照持久化到 ~/.samoffice/shares.json，重启后旧链接仍可用
 	}
 }
 
@@ -712,6 +716,10 @@ func (a *App) startHTTPServer() {
 	h := api.New(a.registry, a.dictMgr)
 	// 桌面版给智能体指南带上隧道 token：/api/health 和 /api/SamOffice-API.md 的响应最前面就是指南，真人打开根路径仍进编辑器。
 	h.RegisterWithToken(r, a.agentToken)
+	if a.sharedoc != nil {
+		a.sharedoc.Register(r, func(c *gin.Context) string { return api.RequestBase(c) }, a.agentToken)
+		r.GET("/api/shared/status", a.sharedoc.StatusHandler())
+	}
 	r.GET("/api/doc/local", h.LocalFileOpen)
 	// officelib：智能体直创 API（/api/lib/doc|xls|ppt|pdf/create 与 print），
 	// 与前端"API"按钮的文档（frontend/public/SamOffice-API.md）保持一致。

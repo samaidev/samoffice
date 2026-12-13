@@ -736,6 +736,10 @@ ${t('sample.md.more')}
     toastTimer.current = setTimeout(() => setToast(''), 2500)
   }, [])
 
+
+
+
+
   // === API 文档按钮：拉取 SamOffice-API.md，自动复制到剪贴板并弹窗展示 ===
   // 复制给智能体后，智能体即可通过 /api/lib/* 与 /api/doc/* 直接创建、编辑、保存、打开各类文档。
   const copyTextToClipboard = async (text: string): Promise<boolean> => {
@@ -799,6 +803,18 @@ ${t('sample.md.more')}
   }, [theme])
 
   const [apiBaseUrl, setApiBaseUrl] = useState('')
+  // 人机共用文档同步状态（智能体写服务器上的同一份文档，界面每2秒拉新版本打开）
+  const [sharedEpoch, setSharedEpoch] = useState(0)
+  const sharedVersionRef = useRef(0)
+  const sharedTokenRef = useRef<string>((() => { try { return sessionStorage.getItem('sam-shared-token') || '' } catch { return '' } })())
+  const sharedPushedRef = useRef('')
+  const sharedAppliedRef = useRef('')
+  const sharedLiveRef = useRef<any>(null)
+  const activateRef = useRef<any>(null)
+  const getBaseRef = useRef<any>(null)
+  const sheetEpochRef = useRef(0)
+  const slideEpochRef = useRef(0)
+
 
   // Get API base URL — called on every save/open in case port wasn't ready on init
   const getApiBase = async (): Promise<string> => {
@@ -820,7 +836,155 @@ ${t('sample.md.more')}
 
   // === API 文档按钮：拉取 SamOffice-API.md，自动复制到剪贴板并弹窗展示 ===
   // 复制给智能体后，智能体即可通过 /api/lib/* 与 /api/doc/* 直接创建、编辑、保存、打开各类文档。
-  const openApiDialog = useCallback(async () => {
+  // 每帧把最新闭包存进 ref，供共用文档轮询在两次渲染之间取到当前窗口内容
+  activateRef.current = activateWindowData
+  getBaseRef.current = getApiBase
+  sheetEpochRef.current = sheetEpoch
+  slideEpochRef.current = slideEpoch
+  sharedLiveRef.current = { tab, filePath, doc, mdContent, htmlContent, sheetSnapshot, slideSnapshot, backendMode: backend?.mode }
+
+  // 人机共用同一份文档：每2秒问一次服务器。智能体写了新版就立刻在本机打开；
+  // 真人改了就推回去（updated_by=user），智能体下一次 GET 就能读到。不下载任何文件。
+  useEffect(() => {
+    if (shareToken) return
+    let cancelled = false
+    const specToUDM = (content: any, title: string): any => {
+      const c = content && typeof content === 'object' ? content : {}
+      const udm = c.document && typeof c.document === 'object' ? c.document : c
+      if (Array.isArray(udm.blocks)) return udm
+      const metaTitle = String(udm.title || title || '智能体文档')
+      const els = Array.isArray(udm.elements) ? udm.elements : []
+      const runsOf = (e: any) => Array.isArray(e.runs) && e.runs.length
+        ? e.runs.map((r: any) => ({ content: String(r.text ?? r.content ?? ''), bold: !!r.bold, italic: !!r.italic, color: r.color || undefined, font: r.font || undefined, fontSize: r.size || e.fontSize || undefined }))
+        : [{ content: String(e.text ?? ''), font: e.font || undefined, fontSize: e.fontSize || undefined }]
+      const blocks = els.map((e: any) => {
+        switch (e.type) {
+          case 'heading': return { level: e.level || 1, inline: runsOf(e), align: e.align || '' }
+          case 'list': return { items: (e.items || []).map((it: any) => [{ inline: [{ content: String(it) }], style: '', align: '' }]), ordered: !!e.ordered, style: '' }
+          case 'table': return { rows: (e.rows || []).map((row: any, ri: number) => (row || []).map((cell: any) => ({ inline: [{ content: String(cell ?? '') }], isHeader: ri === 0 }))), width: [] }
+          case 'code': return { language: e.language || '', code: e.code ?? e.text ?? '' }
+          case 'toc': return { inline: [{ content: '目录' }], style: '', align: '' }
+          default: {
+            const b: any = { inline: runsOf(e), style: '', align: e.align || '' }
+            const props: any = {}
+            if (e.firstLineIndent) props.firstLine = `${e.firstLineIndent}em`
+            if (e.lineSpacing) props.lineHeight = String(e.lineSpacing)
+            if (e.spaceBefore) props.spaceBefore = e.spaceBefore
+            if (e.spaceAfter) props.spaceAfter = e.spaceAfter
+            if (Object.keys(props).length) b.props = props
+            return b
+          }
+        }
+      })
+      return { meta: { title: metaTitle }, blocks: blocks.length ? blocks : [{ inline: [{ content: '' }], style: '', align: '' }] }
+    }
+    const xlsxToSheets = (content: any): any[] => {
+      const rawSheets: any[] = Array.isArray(content) ? content : (Array.isArray(content?.sheets) ? content.sheets : [content && typeof content === 'object' ? content : []])
+      const colToNum = (letters: string) => { let n = 0; for (const ch of letters.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1 }
+      const keyOf = (k: string) => { const m = /^([A-Za-z]+)(\d+)$/.exec(k); if (m) return `${parseInt(m[2], 10) - 1}-${colToNum(m[1])}`; return k }
+      return (rawSheets.length ? rawSheets : [{ name: 'Sheet1', cells: {} }]).map((sh: any, si: number) => {
+        const cells: Record<string, any> = {}
+        const put = (k: string, v: any) => { if (v == null) return; if (typeof v === 'object') { cells[keyOf(k)] = { ...v, value: v.value != null ? String(v.value) : '' } } else { cells[keyOf(k)] = { value: String(v) } } }
+        if (sh && Array.isArray(sh.rows)) {
+          (sh.headers || []).forEach((h: any, ci: number) => { cells[`0-${ci}`] = { value: String(h), bold: true } })
+          sh.rows.forEach((row: any, ri: number) => { (row || []).forEach((v: any, ci: number) => put(`${ri + 1}-${ci}`, v)) })
+        } else if (sh && sh.cells) {
+          Object.entries(sh.cells).forEach(([k, v]) => put(k, v))
+        }
+        const colWidths: any = {}
+        if (sh?.colWidths) { Object.entries(sh.colWidths).forEach(([k, v]: any) => { const idx = /^\d+$/.test(k) ? parseInt(k, 10) : colToNum(k); const w = Number(v); if (Number.isFinite(w) && w > 0) colWidths[idx] = w > 30 ? w : Math.round(w * 8) }) }
+        const out: any = { name: String(sh?.name || `Sheet${si + 1}`), cells }
+        if (Object.keys(colWidths).length) out.colWidths = colWidths
+        if (sh?.freeze) out.freeze = String(sh.freeze)
+        return out
+      })
+    }
+    const pptxToSlides = (content: any): any[] => {
+      const c = content && typeof content === 'object' ? content : {}
+      const raw: any[] = Array.isArray(c.slides) ? c.slides : []
+      const pageW = Number(c.pageW) || 12192000, pageH = Number(c.pageH) || 6858000
+      return raw.map((s: any) => {
+        if (Array.isArray(s.shapes)) return { title: String(s.title || ''), content: String(s.content || (Array.isArray(s.bullets) ? s.bullets.join('\n') : '')), notes: s.notes || '', bg: s.bg, shapes: s.shapes, pageW: s.pageW || pageW, pageH: s.pageH || pageH, transition: s.transition, masterShapes: s.masterShapes }
+        const bullets: string[] = Array.isArray(s.bullets) ? s.bullets.map(String) : (typeof s.content === 'string' ? s.content.split('\n').filter(Boolean) : [])
+        const titleText = String(s.title || '')
+        const shapes: any[] = []
+        if (titleText) shapes.push({ kind: 'text', x: Math.round(pageW * 0.06), y: Math.round(pageH * 0.08), cx: Math.round(pageW * 0.88), cy: Math.round(pageH * 0.16), text: titleText, sizePt: 36, bold: true, align: 'l', paras: [{ runs: [{ text: titleText, sizePt: 36, bold: true }] }] })
+        if (bullets.length) shapes.push({ kind: 'text', x: Math.round(pageW * 0.06), y: Math.round(pageH * 0.3), cx: Math.round(pageW * 0.88), cy: Math.round(pageH * 0.6), text: bullets.join('\n'), sizePt: 20, align: 'l', paras: bullets.map(t => ({ runs: [{ text: t, sizePt: 20 }] })) })
+        return { title: titleText, content: bullets.join('\n'), notes: String(s.notes || ''), bg: s.bg, shapes, pageW, pageH }
+      })
+    }
+    const applyShared = (kind: string, title: string, content: any) => {
+      const act = activateRef.current; if (!act) return
+      const clean = (title || '').replace(/\.[^.]+$/, '').trim() || '智能体文档'
+      setSharedEpoch(e => e + 1)
+      if (kind === 'docx') act({ type: 'document', path: `${clean}.docx`, title: clean, doc: specToUDM(content, title) })
+      else if (kind === 'xlsx') { act({ type: 'spreadsheet', path: `${clean}.xlsx`, title: clean, sheets: xlsxToSheets(content), sheetEpoch: sheetEpochRef.current + 1 }); setSheetEpoch(e => e + 1) }
+      else if (kind === 'pptx') { act({ type: 'slide', path: `${clean}.pptx`, title: clean, slides: pptxToSlides(content), slideEpoch: slideEpochRef.current + 1 }); setSlideEpoch(e => e + 1) }
+      else if (kind === 'md' || kind === 'markdown') act({ type: 'markdown', path: `${clean}.md`, title: clean, md: typeof content === 'string' ? content : String(content?.text || content?.content || '') })
+      else if (kind === 'html') act({ type: 'html', path: `${clean}.html`, title: clean, html: typeof content === 'string' ? content : String(content?.html || content?.content || '') })
+      else if (kind === 'pdf') {
+        const b64 = String(typeof content === 'string' ? content : (content?.base64 || '')).replace(/^data:.*;base64,/, '')
+        try {
+          const bin = atob(b64); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+          const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }))
+          act({ type: 'pdf', path: `${clean}.pdf`, title: clean, pdf: { url, name: `${clean}.pdf`, nonce: Date.now() } })
+        } catch {}
+      }
+    }
+    const currentContent = () => {
+      const L: any = sharedLiveRef.current; if (!L || !L.filePath) return null
+      const title = L.filePath.split(/[\\/]/).pop() || ''
+      switch (L.tab) {
+        case 'document': return { kind: 'docx', title, content: L.doc }
+        case 'spreadsheet': return L.sheetSnapshot ? { kind: 'xlsx', title, content: { sheets: L.sheetSnapshot } } : null
+        case 'slide': return L.slideSnapshot ? { kind: 'pptx', title, content: { pageW: L.slideSnapshot[0]?.pageW, pageH: L.slideSnapshot[0]?.pageH, slides: L.slideSnapshot } } : null
+        case 'markdown': return { kind: 'md', title, content: L.mdContent }
+        case 'html': return { kind: 'html', title, content: L.htmlContent }
+        default: return null
+      }
+    }
+    const tick = async () => {
+      if (cancelled) return
+      const L: any = sharedLiveRef.current
+      if (!L || L.backendMode === 'wasm') return
+      try {
+        const base = await (getBaseRef.current ? getBaseRef.current() : appBase())
+        const tokQ = new URLSearchParams(window.location.search).get('token') || ''
+        const q = tokQ ? `?token=${encodeURIComponent(tokQ)}` : ''
+        const r = await fetch(`${base}/api/shared/heartbeat${q}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ since: sharedVersionRef.current, kind: (currentContent() as any)?.kind || '', title: L.filePath ? L.filePath.split(/[\\/]/).pop() : '', token: sharedTokenRef.current }) })
+        if (!r.ok) return
+        const d: any = await r.json().catch(() => null)
+        if (!d || cancelled) return
+        if (d.token) { sharedTokenRef.current = d.token; try { sessionStorage.setItem('sam-shared-token', d.token) } catch {} }
+        if (d.exists && d.version > sharedVersionRef.current && d.changed && d.content !== undefined && d.updated_by !== 'user') {
+          sharedVersionRef.current = d.version
+          try { sharedAppliedRef.current = JSON.stringify(d.content) } catch {}
+          applyShared(String(d.kind || 'docx'), String(d.title || ''), d.content)
+          return
+        }
+        if (d.exists && d.version > sharedVersionRef.current) sharedVersionRef.current = d.version
+        const cur: any = currentContent()
+        if (cur && cur.content !== undefined && cur.content !== null) {
+          let fp = ''
+          try { fp = JSON.stringify(cur.content) } catch { return }
+          if (fp && fp !== sharedPushedRef.current && fp !== sharedAppliedRef.current) {
+            const pr = await fetch(`${base}/api/shared/session${q}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: cur.kind, title: cur.title, content: cur.content, updated_by: 'user' }) })
+            if (pr.ok) {
+              const pd: any = await pr.json().catch(() => null)
+              sharedPushedRef.current = fp; sharedAppliedRef.current = fp
+              if (pd && pd.version) sharedVersionRef.current = pd.version
+            }
+          }
+        }
+      } catch {}
+    }
+    void tick()
+    const id = setInterval(() => { void tick() }, 2000)
+    return () => { cancelled = true; clearInterval(id) }
+  }, [shareToken])
+
+
+    const openApiDialog = useCallback(async () => {
     let md = ''
     try {
       const resp = await fetch('SamOffice-API.md', { cache: 'no-store' })
@@ -2212,7 +2376,7 @@ ${t('sample.md.more')}
         <div className="flex-1 overflow-hidden min-w-0">
           {tab === 'document' && (
             <DocumentEditor
-              key={activeWindowId ?? 'about'}
+              key={`${activeWindowId ?? 'about'}-s${sharedEpoch}`}
               document={doc}
               spellErrors={spellErrors}
               onChange={handleDocChange}
@@ -2232,7 +2396,7 @@ ${t('sample.md.more')}
           )}
           {tab === 'spreadsheet' && (
             <SpreadsheetEditor
-              key={`${activeWindowId}-${sheetEpoch}`}
+              key={`${activeWindowId}-${sheetEpoch}-s${sharedEpoch}`}
               title={t('app.sheet1')}
               initialSheets={sheetInitial || undefined}
               onSheetsChange={setSheetSnapshot}
@@ -2245,7 +2409,7 @@ ${t('sample.md.more')}
           )}
           {tab === 'slide' && (
             <SlideEditor
-              key={`${activeWindowId}-${slideEpoch}`}
+              key={`${activeWindowId}-${slideEpoch}-s${sharedEpoch}`}
               initialSlides={slideInitial || undefined}
               onSlidesChange={handleSlideSnapshot}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
@@ -2257,7 +2421,7 @@ ${t('sample.md.more')}
           )}
           {tab === 'markdown' && (
             <MarkdownHtmlEditor
-              key={activeWindowId ?? 'md'}
+              key={`${activeWindowId ?? 'md'}-s${sharedEpoch}`}
               initialContent={mdContent}
               mode="markdown"
               onChange={setMdContent}
@@ -2270,7 +2434,7 @@ ${t('sample.md.more')}
           )}
           {tab === 'html' && (
             <MarkdownHtmlEditor
-              key={activeWindowId ?? 'html'}
+              key={`${activeWindowId ?? 'html'}-s${sharedEpoch}`}
               initialContent={htmlContent}
               mode="html"
               onChange={setHtmlContent}
