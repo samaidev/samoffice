@@ -47,6 +47,17 @@ function blockToPM(b: Block, schema: Schema, comments?: Comment[]): Node {
     }
     case 'paragraph': {
       const p = b as any
+      const pr = p.props || {}
+      // 导入的 Word 自动目录条目：一个可点击跳转的 tocLink（点线引导符 + 右对齐页码）
+      if (Number(pr.tocLevel) > 0) {
+        const link = schema.nodes.tocLink.create({
+          target: pr.tocTarget || '',
+          label: pr.tocLabel || p.inline?.[0]?.content || '',
+          page: pr.tocPage != null ? String(pr.tocPage) : '',
+          level: Number(pr.tocLevel) || 1,
+        })
+        return schema.node('paragraph', applyParaAttrsFromProps(p, { style: 'TOC Entry', align: '', id: '' }), [link])
+      }
       return schema.node('paragraph', applyParaAttrsFromProps(p, { style: p.style || '', align: p.align || '', id: p.id || '' }), inlineToPM(p.inline, schema, comments))
     }
     case 'codeBlock': {

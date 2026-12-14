@@ -2858,8 +2858,10 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
           }
           const link = el?.closest?.('.sam-toc-link') as HTMLElement | null
           if (link) {
-            const tid = link.getAttribute('data-target')
-            if (tid) { jumpToHeading(tid); return true }
+            const tid = link.getAttribute('data-target') || ''
+            const label = link.querySelector('.sam-toc-text')?.textContent || ''
+            jumpToHeading(tid, label)
+            return true
           }
           const cm = el?.closest?.('.comment-mark') as HTMLElement | null
           if (cm) {
@@ -3250,21 +3252,40 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     applyStyle(name, fmt)
   }
 
-  const jumpToHeading = (tid: string) => {
+  const jumpToHeading = (tid: string, label?: string) => {
     const v = viewRef.current
-    if (!v || !tid) return
+    if (!v) return
     const { state } = v
+    const isHead = (n: any) => n.type.name === 'heading' || n.type.name === 'paragraph'
     let found = -1
-    state.doc.descendants((node: any, pos: number) => {
-      if (node.attrs.id === tid && (node.type.name === 'heading' || node.type.name === 'paragraph')) { found = pos; return false }
-    })
-    if (found >= 0) {
-      const tr = state.tr.setSelection(TextSelection.create(state.doc, found + 1))
-      v.dispatch(tr)
-      focusNoJump()
-      const dom = v.nodeDOM(found) as HTMLElement | null
-      dom?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    if (tid) {
+      state.doc.descendants((node: any, pos: number) => {
+        if (found < 0 && node.attrs.id === tid && isHead(node)) { found = pos; return false }
+      })
     }
+    // 兜底：导入的目录条目偶尔指向不存在的书签（Word 里删除过标题），
+    // 用目录文字匹配标题，避免“点了没反应”。
+    if (found < 0 && label) {
+      const norm = (x: string) => x.replace(/[\s\u3000]+/g, '').replace(/^[0-9０-９.．、]+/, '')
+      const want = norm(label)
+      if (want) {
+        state.doc.descendants((node: any, pos: number) => {
+          if (found >= 0 || !isHead(node)) return
+          const text = norm(node.textContent || '')
+          if (text && (text === want || text.includes(want) || want.includes(text))) { found = pos; return false }
+        })
+      }
+    }
+    if (found < 0) return
+    try {
+      const sel = TextSelection.near(state.doc.resolve(Math.min(found + 1, state.doc.content.size)))
+      v.dispatch(state.tr.setSelection(sel))
+    } catch { /* 空节点/原子节点无法放置光标时只滚动 */ }
+    focusNoJump()
+    let dom: HTMLElement | null = null
+    try { dom = v.nodeDOM(found) as HTMLElement | null } catch { dom = null }
+    if (!dom && tid) dom = v.dom.querySelector(`[data-block-id="${tid.replace(/"/g, '\\"')}"]`) as HTMLElement | null
+    dom?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
   // 判定目录相关段落：标题段（style='Table of Contents'）或条目段（style='TOC Entry'/含 tocLink）
@@ -5359,7 +5380,19 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             if (headings.length === 0) return <div className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{t('doc.noHeadings') || '无标题'}</div>
             return headings.map((h, i) => (
               <div key={i} className="text-xs cursor-pointer hover:bg-slate-100 rounded px-1 py-0.5" style={{ marginLeft: (h.level - 1) * 12, color: 'var(--color-text-secondary)' }}
-                onClick={() => { const v = viewRef.current; if (v) { v.dispatch(v.state.tr.setSelection(TextSelection.near(v.state.doc.resolve(h.pos)))); focusNoJump() } }}>
+                onClick={() => {
+                  const v = viewRef.current
+                  if (!v) return
+                  try {
+                    v.dispatch(v.state.tr.setSelection(TextSelection.near(v.state.doc.resolve(h.pos))))
+                  } catch { /* 空标题节点：仅滚动 */ }
+                  focusNoJump()
+                  let dom: HTMLElement | null = null
+                  try { dom = v.nodeDOM(h.pos) as HTMLElement | null } catch { dom = null }
+                  const bid = v.state.doc.nodeAt(h.pos)?.attrs?.id
+                  if (!dom && bid) dom = v.dom.querySelector(`[data-block-id="${bid}"]`) as HTMLElement | null
+                  dom?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }}>
                 {h.text || `(H${h.level})`}
               </div>
             ))

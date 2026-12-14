@@ -102,32 +102,77 @@ export function createPaginationPlugin(
   // 测量可拆块（段落/标题/代码块）内部“行首”位置：
   // 返回 [{offset, top}]，offset 为块内字符偏移（用于换算文档 pos），
   // top 为该行首相对块顶的像素（布局像素，未缩放，与 naturalTop 同坐标系）。
-  const measureLineTops = (el: HTMLElement, blockFrom: number): { offset: number; top: number; height: number }[] => {
+  //
+  // 性能：旧实现对每块的每个字符调一次 getBoundingClientRect —— 浏览器对
+  // 每个查询都做布局失效校验，整篇 1210 块 / 10 万余字符必然是秒级卡顿
+  // （主线程 longtask 实测 16s+）。两处优化：
+  // 1) 只对"行首候选字符"测 rect：段首、以及前一字符是换行特征
+  //    （空格/制表/连字符/中文/标点紧接）的位置——行折行只可能发生在这类
+  //    位置之后；块内同一行连续字符 top 不变，无需逐字测。偏移量仍按完整
+  //    文本累计（charOffset 照常推进），KaTeX 等原子节点不产生文本节点、
+  //    不贡献字符偏移（与旧实现一致，原子节点在 DOM 里是单个元素）。
+  // 2) 按 (节点 key, 布局宽) 缓存行表：文档内容/页面几何未变时，同块的
+  //    行表在增量编辑、校验轮、heal 重算之间可复用。key = 块节点引用
+  //    （PM 节点不可变，内容一变就是新引用，天然失效）；布局宽 = clientWidth
+  //    （缩放/改边距后宽变即失效）。缓存上限 4096 条，超限整体清空。
+  const lineTopsCache = new Map<any, { w: number; rows: { offset: number; top: number; height: number }[] }>()
+  // 子块几何缓存（表格行/列表条目）：key = 块节点引用（内容变更即新引用失效），
+  // 值附带测量时的布局宽（clientWidth），宽变（缩放/边距变化）即失效。
+  // 打开大文档时 heal/校验轮的重复重算不再对每张表逐行 rect。
+  const subTopsCache = new Map<any, { w: number; tops: { top: number; h: number }[] }>()
+  const measureLineTops = (el: HTMLElement, blockFrom: number, nodeKey?: any): { offset: number; top: number; height: number }[] => {
+    const cacheW = el.clientWidth
+    if (nodeKey) {
+      const hit = lineTopsCache.get(nodeKey)
+      if (hit && hit.w === cacheW) return hit.rows
+    }
     const res: { offset: number; top: number; height: number }[] = []
     const elTop = el.getBoundingClientRect().top
     let charOffset = 0
     const range = document.createRange()
+    // 需要测 rect 的字符谓词：行首只可能出现在这些字符处或其后首字符处。
+    const isWrapCand = (ch: string): boolean => {
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '-' || ch === '\u00a0') return true
+      const c = ch.charCodeAt(0)
+      // CJK / 中文标点：其后任意位置都可能折行（旧逐字测量的覆盖面）
+      return (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)
+    }
     // 记录“已见过的最大行顶”，用它而非 res 末项做比较：
     // 若某个字符 rect 异常（空 rect / 折行空格返回 0），不会把基准拉坏，
     // 从而避免“只测出 1 行”导致整段永不断行、文字冲出下直角。
     let lastTop = Number.NEGATIVE_INFINITY
+    let walkPrevCand = true // 开头视作候选 → 首字符必测
     const walk = (node: Node) => {
       if (node.nodeType === Node.TEXT_NODE) {
         const text = node.textContent || ''
+        // prevCand = 上一个已测字符是否在候选集（候选字符之后下一字符可能是新行首）。
+        // 首个字符（i===0）一律测（块首行）。块中一段连续纯 Latin 字符只测段首
+        // + 候选后第一个字符。如遇原子节点（公式/图片）夹在文本中间，下一文本
+        // 节点首字强制测（原子后可能另起一行——见下方 nodeStart 逻辑）。
         for (let i = 0; i < text.length; i++) {
-          range.setStart(node, i)
-          range.setEnd(node, i + 1)
-          const rect = range.getBoundingClientRect()
-          // 空 rect（width=height=0 且 top=0）为无效测量，跳过，不污染基准
-          if (rect.height === 0 && rect.width === 0) continue
-          const top = rect.top - elTop
-          // 行首：比“已见最大行顶”明显下移（>1px）即认为是新的一行
-          if (res.length === 0 || top > lastTop + 1) {
-            res.push({ offset: charOffset + i, top, height: rect.height || 0 })
-            lastTop = top
-          } else if (top > lastTop) {
-            lastTop = top
+          const measure = i === 0 || walkPrevCand
+          if (measure) {
+            const ch = text[i]
+            const prevC = i > 0 ? text[i - 1] : ''
+            const cand = isWrapCand(ch) || (prevC !== '' && isWrapCand(prevC))
+            if (cand || i === 0) {
+              range.setStart(node, i)
+              range.setEnd(node, i + 1)
+              const rect = range.getBoundingClientRect()
+              // 空 rect（width=height=0 且 top=0）为无效测量，跳过，不污染基准
+              if (!(rect.height === 0 && rect.width === 0)) {
+                const top = rect.top - elTop
+                // 行首：比“已见最大行顶”明显下移（>1px）即认为是新的一行
+                if (res.length === 0 || top > lastTop + 1) {
+                  res.push({ offset: charOffset + i, top, height: rect.height || 0 })
+                  lastTop = top
+                } else if (top > lastTop) {
+                  lastTop = top
+                }
+              }
+            }
           }
+          walkPrevCand = isWrapCand(text[i])
         }
         charOffset += text.length
       } else {
@@ -138,7 +183,12 @@ export function createPaginationPlugin(
         ) {
           return
         }
-        for (const c of Array.from(node.childNodes)) walk(c)
+        for (const c of Array.from(node.childNodes)) {
+          walk(c)
+          // 原子/元素子节点后强制续测：下一个文本节点首字必测（公式/图片
+          // 后文本可能另起一行）。文本节点自身经 walkPrevCand 链处理，不在此列。
+          if (c.nodeType === Node.ELEMENT_NODE) walkPrevCand = true
+        }
       }
     }
     // 跳过分页 widget 本身，避免其影响测量
@@ -158,6 +208,10 @@ export function createPaginationPlugin(
     // 行级判定自然生效（放不下当前页就整块推到下一页内容区顶）。
     if (res.length === 0 && blockH > 0) {
       res.push({ offset: 0, top: 0, height: blockH })
+    }
+    if (nodeKey) {
+      if (lineTopsCache.size > 4096) lineTopsCache.clear()
+      lineTopsCache.set(nodeKey, { w: cacheW, rows: res })
     }
     return res
   }
@@ -268,9 +322,6 @@ export function createPaginationPlugin(
         const el = children[k]
         const elTop = el.getBoundingClientRect().top
         const z = m.zoom > 0 ? m.zoom : 1
-        const rows = nd.type.name === 'table'
-          ? Array.from(el.querySelectorAll('tbody > tr'))
-          : Array.from(el.querySelectorAll(':scope > li'))
         if (nd.type.name === 'table') {
           // 逐行收集单元格节点与位置（用于跨页表格的逐格边框归一化）。
           // 样式从节点属性重建（cellDomStyle），绝不读 DOM —— DOM 已被上一轮
@@ -283,20 +334,32 @@ export function createPaginationPlugin(
             cellNodes[k].push(cells)
           })
         }
+        // 子块几何缓存命中：跳过逐行 rect（cellNodes 已在上方收集，不受影响）
+        const cacheHit = subTopsCache.get(nd)
+        if (cacheHit && cacheHit.w === el.clientWidth) {
+          subTops[k] = cacheHit.tops
+          continue
+        }
+        const rows = nd.type.name === 'table'
+          ? Array.from(el.querySelectorAll('tbody > tr'))
+          : Array.from(el.querySelectorAll(':scope > li'))
         for (const row of rows as HTMLElement[]) {
           const r = row.getBoundingClientRect()
           subTops[k].push({ top: (r.top - elTop) / z, h: row.offsetHeight })
         }
+        if (subTopsCache.size > 512) subTopsCache.clear()
+        subTopsCache.set(nd, { w: el.clientWidth, tops: subTops[k] })
       }
 
-      // 测量可拆块内部的“行首”位置（相对块顶的像素）
-      const lineTops: { offset: number; top: number; height: number }[][] = children.map(() => [])
-      for (let k = 0; k < K; k++) {
-        if (!splittable(nodes[k].type.name)) continue
-        lineTops[k] = measureLineTops(children[k], froms[k])
+      // 测量可拆块内部的“行首”位置（相对块顶的像素）。
+      // 性能：只为真正跨页的可拆块测量。旧实现打开文档即对全部段落逐字符
+      // getBoundingClientRect（大文档 10 万+ 次强制布局），首屏要等数秒。
+      // 现在按需测量：块完整落在一页内时完全跳过。
+      const lineTops: ({ offset: number; top: number; height: number }[] | null)[] = children.map(() => null)
+      const getLineTops = (k: number) => {
+        if (!lineTops[k]) lineTops[k] = measureLineTops(children[k], froms[k], nodes[k])
+        return lineTops[k] as { offset: number; top: number; height: number }[]
       }
-
-      dom.classList.remove('pg-measuring')
 
       // 用“绝对坐标 → 页码”直接映射（业界标准，参考 LibreOffice SwTextFrameBreak：
       // 内容位置决定所在页，而非累加 curPage）。坐标均为“正文内容盒坐标系”（不含 marginTop）。
@@ -379,7 +442,10 @@ export function createPaginationPlugin(
           // 本块首个可见片段高度：段落/标题取首行，表格/列表取首行/首条目，其余取整块
           let firstTop = cumTop[k] + runningShift
           let firstH = children[k].offsetHeight
-          if (splittable(name) && lineTops[k].length) firstH = lineTops[k][0].height
+          if (splittable(name)) {
+            const lt = getLineTops(k)
+            if (lt.length) firstH = lt[0].height
+          }
           else if (rowSplittable(name) && subTops[k].length) firstH = Math.min(subTops[k][0].h, per)
           firstH = Math.min(firstH, per) // 防测量异常导致的死循环
           let seamPage = pageOf(firstTop)
@@ -573,6 +639,13 @@ export function createPaginationPlugin(
           }
           contentMaxY = Math.max(contentMaxY, actualTop + blockH)
         } else {
+          // 块整体完整落在一页内 → 无需测行（首行已放得下、块底也没越下直角时，
+          // 逐行判定必然无断点）。整篇只有真正跨页的少数段落才付测量成本。
+          // 判定与行级断同一套安全余量（+5.5），±亚像素误差由 verifyPass/heal 兜底。
+          if (blockTop + blockH <= pageBottomOf(blockPageNo) + 5.5) {
+            blockPage[k] = blockPageNo
+            contentMaxY = Math.max(contentMaxY, blockTop + blockH)
+          } else {
           // 可拆块：逐行判断（LibreOffice SwTextFrameBreak::IsBreakNow 语义）。
           // 关键：比较“整行底边”（top + height）与“当前页内容区底边”。
           // 仅当整行放不下当前页时才断，断点把该行推到“下一个能容纳它的页”内容区顶，
@@ -591,8 +664,9 @@ export function createPaginationPlugin(
                                         // （SUPervisor PATCH 2026-10-07：修复多断块残留溢出）
           let firstBreakShift = 0       // 首个断点造成的块整体推下量（视觉顶偏移，诊断用）
           let renderedBottom = blockTop // 最后一行渲染后的底边（含 cumShift）
-          for (let li = 0; li < lineTops[k].length; li++) {
-            const ln = lineTops[k][li]
+          const lines = getLineTops(k)
+          for (let li = 0; li < lines.length; li++) {
+            const ln = lines[li]
             const lineTop = blockTop + ln.top + cumShift // 行“渲染顶”（含更早断点推下）
             const lineBottom = lineTop + ln.height       // 行渲染底
             // 本行落在哪一页：从上一行所在页继续，渲染行底超出当前页底则向后找
@@ -645,9 +719,13 @@ export function createPaginationPlugin(
           actualTop = blockTop + firstBreakShift
           blockPage[k] = prevLinePage
           contentMaxY = Math.max(contentMaxY, renderedBottom)
+          }
         }
         actualTops[k] = actualTop
       }
+
+      // 按需测量已结束，恢复常规布局（断点 margin 重新生效）
+      dom.classList.remove('pg-measuring')
 
       // 防瞬态测量异常（Supervisor FIX 2026-10-08）：
       // 字体加载/NodeView 抖动等瞬态会把某轮 contentMaxY 抬高一大截（虚增页数 →
@@ -967,7 +1045,7 @@ export function createPaginationPlugin(
             pageRects: rects.map((r) => ({ top: Math.round(r.top), h: Math.round(r.height) })),
             lastLineOfFirstBlock: (lineTops[0] || []).length
               ? (() => {
-                  const a = lineTops[0]
+                  const a = lineTops[0] || []
                   const ln = a[a.length - 1]
                   return { top: Math.round(ln.top), h: Math.round(ln.height), bottom: Math.round(ln.top + ln.height) }
                 })()
@@ -1098,7 +1176,10 @@ export function createPaginationPlugin(
           }
         })
       }
-      if (fixes.length && round < 4) {
+      // 校验轮上限 2：原 4 轮意味着最坏 5 次全量 DOM 扫描 + 4 次 dispatch
+      // 叠加在打开首屏上（longtask 实测）。正向计算误差靠第 1 轮修正即可收敛，
+      // 第 2 轮只兜临界翻转；超过则停（剩余块靠 heal 下一节拍事实更正）。
+      if (fixes.length && round < 2) {
         const cur2 = paginationKey.getState(view.state) as DecorationSet | null
         if (cur2) {
           const curDecos = cur2.find()
@@ -1181,7 +1262,14 @@ export function createPaginationPlugin(
       // 临界断点间漂移（4 次实测 1 次回程 zoom 残留旧 mt，bad=10）。
       // 定时扫一次「块顶落在页间空白带」的漏断块并按 DOM 实况修正 ——
       // 稳态最终一致；无漏断时零 dispatch（无副作用、不抖动）。
+      // heal 退避状态：连续触发（needFix）时节拍翻倍（800→6400 上限），
+      // 一次无漏断即复位到 800ms。大文档首屏 heal 若每 800ms 全量扫一遍
+      // 1210 块并连带 schedule 整篇重算，是打开后十几秒主线程 saturating 的
+      // 元凶之一；退避后稳态探测成本降到原来的 1/8，响应仍在秒级。
+      let healDelay = 800
+      let healTimer = 0
       const heal = () => {
+        healTimer = window.setTimeout(heal, healDelay)
         // round40：拖选进行中不做自愈检查（会 dispatch 装饰事务重置 DOM 选区）
         if (mouseDownActive) return
         try {
@@ -1204,10 +1292,15 @@ export function createPaginationPlugin(
             const r = bt % step2
             if (r > per2 + 0.5 && r < step2 - 0.5) { needFix = true; break }
           }
-          if (needFix) { schedule(editorView); verifyPass(editorView, 0) }
+          if (needFix) {
+            schedule(editorView); verifyPass(editorView, 0)
+            healDelay = Math.min(6400, healDelay * 2)
+          } else {
+            healDelay = 800
+          }
         } catch { /* ignore */ }
       }
-      const healTimer = window.setInterval(heal, 800)
+      healTimer = window.setTimeout(heal, healDelay)
       // round40：手势监听（mousedown 挂起 / mouseup 恢复 + 补一轮重算）
       const disarmGestureWatch = armGestureWatch(editorView)
       return {
@@ -1222,7 +1315,7 @@ export function createPaginationPlugin(
         },
         destroy: () => {
           cancelAnimationFrame(initHandle)
-          window.clearInterval(healTimer)
+          window.clearTimeout(healTimer)
           disarmGestureWatch()
           delete (window as any).__pgRecompute
         },

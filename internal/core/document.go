@@ -166,8 +166,9 @@ type Inline interface {
 // === 块级实现 ===
 
 type Paragraph struct {
-        Inline []Inline       `json:"inline"`
-        Style  string         `json:"style,omitempty"`
+	Inline []Inline       `json:"inline"`
+	ID     string         `json:"id,omitempty"` // 书签锚点（Word bookmarkStart），供目录跳转
+	Style  string         `json:"style,omitempty"`
         Align  string         `json:"align,omitempty"`
         Props  map[string]any `json:"props,omitempty"`
 }
@@ -176,8 +177,9 @@ func (Paragraph) isBlock()          {}
 func (Paragraph) BlockType() string { return "paragraph" }
 
 type Heading struct {
-        Level  int            `json:"level"`
-        Inline []Inline       `json:"inline"`
+	Level  int            `json:"level"`
+	ID     string         `json:"id,omitempty"` // 书签锚点（Word bookmarkStart），供目录跳转
+	Inline []Inline       `json:"inline"`
         Style  string         `json:"style,omitempty"`
         Align  string         `json:"align,omitempty"` // left | center | right | justify
         Props  map[string]any `json:"props,omitempty"`

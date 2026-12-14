@@ -1389,6 +1389,8 @@ func parseParagraph(dec *xml.Decoder, footnotes map[string]footnoteParsed, fn ma
 	inPPr := false             // 当前是否处于 <w:pPr> 内（用于区分段落属性与 run 属性的同名元素，如 w:spacing）
 	inNumPr := false           // 当前是否处于 <w:numPr> 内（列表编号引用）
 	paraNum := numPrInfo{}     // 段落的 numId/ilvl，经 numOut 回传给调用方聚合列表
+	paraBookmark := ""         // 段落内首个书签（优先 _Toc*）：目录跳转锚点
+	tocAnchor := ""            // 目录条目内超链接指向的书签（w:hyperlink w:anchor）
 	setProp := func(k string, v any) {
 		if para.Props == nil {
 			para.Props = map[string]any{}
@@ -1587,6 +1589,24 @@ func parseParagraph(dec *xml.Decoder, footnotes map[string]footnoteParsed, fn ma
 						para.Style = a.Value
 					}
 				}
+			case "bookmarkStart": // 书签起点：Word 目录的 PAGEREF/hyperlink 用它跳转
+				for _, a := range t.Attr {
+					if a.Name.Local == "name" && a.Value != "" {
+						if paraBookmark == "" || strings.HasPrefix(a.Value, "_Toc") {
+							paraBookmark = a.Value
+						}
+					}
+				}
+			case "hyperlink": // 目录条目：超链接锚点 = 标题书签名
+				for _, a := range t.Attr {
+					if a.Name.Local == "anchor" && a.Value != "" {
+						tocAnchor = a.Value
+					}
+				}
+			case "tab": // run 内制表符：目录条目用它分隔标题与页码
+				if inRun {
+					curText.Content += "\t"
+				}
 			case "jc": // justify/align
 				for _, a := range t.Attr {
 					if a.Name.Local == "val" {
@@ -1720,11 +1740,12 @@ func parseParagraph(dec *xml.Decoder, footnotes map[string]footnoteParsed, fn ma
 				writeOMMLStart(&frag, t)
 				collectOMMLPrefixed(dec, &frag, t.Name.Local)
 				ommlFrag := frag.String()
-				para.Inline = append(para.Inline, &core.InlineMath{
-					Formula: ommlToLatex(ommlFrag),
-					OMML:    ommlFrag,
-					Display: t.Name.Local == "oMathPara",
-				})
+				// 中英混排公式（Word 里把整句中文打进公式对象）：顶层 m:r 里含
+				// 连续中文的 run 在前端 KaTeX 里渲染成挤成一团/超宽原子节点。
+				// 按顶层 run 切分：中文 run → 普通正文 Text（字体跟随段落 run 属性，
+				// 这里取段落默认 12pt/minorEastAsia），其余合并为 InlineMath。
+				// OMML 原文按段拆分（每个 InlineMath 带自己那段原文），导出直写仍保真。
+				para.Inline = append(para.Inline, splitMixedOMML(ommlFrag, t.Name.Local == "oMathPara")...)
 			}
 		case xml.EndElement:
 			if t.Name.Local == "pPr" {
@@ -1775,6 +1796,57 @@ func parseParagraph(dec *xml.Decoder, footnotes map[string]footnoteParsed, fn ma
 					st = media.styles.resolve(para.Style)
 					applyParagraphStyle(para, st)
 				}
+				// 目录条目（Word 样式 toc 1..toc 9）：拆出标题与页码，
+				// 转成前端可渲染点线引导符、可点击跳转的 TOC Entry。
+				tocLevel := 0
+				if st != nil {
+					lname := strings.ToLower(strings.TrimSpace(st.Name))
+					if strings.HasPrefix(lname, "toc ") {
+						tocLevel = atoiSafe(strings.TrimSpace(strings.TrimPrefix(lname, "toc ")))
+						if tocLevel < 1 || tocLevel > 9 {
+							tocLevel = 0
+						}
+					}
+				}
+				if tocLevel > 0 {
+					full := ""
+					for _, in := range para.Inline {
+						switch tx := in.(type) {
+						case core.Text:
+							full += tx.Content
+						case *core.Text:
+							full += tx.Content
+						}
+					}
+					if cut := strings.LastIndex(full, "\t"); cut >= 0 {
+						label := strings.TrimSpace(strings.ReplaceAll(full[:cut], "\t", " "))
+						page := strings.TrimSpace(full[cut+1:])
+						if label != "" {
+							setProp("tocLevel", tocLevel)
+							setProp("tocLabel", label)
+							if page != "" {
+								setProp("tocPage", page)
+							}
+							if tocAnchor != "" {
+								setProp("tocTarget", tocAnchor)
+							}
+							para.Style = "TOC Entry"
+							para.Align = ""
+							para.Inline = []core.Inline{core.Text{Content: label}}
+						}
+					}
+				} else {
+					// 其它段落：制表符按旧行为丢弃
+					for i, in := range para.Inline {
+						if tx, ok := in.(core.Text); ok && strings.Contains(tx.Content, "\t") {
+							tx.Content = strings.ReplaceAll(tx.Content, "\t", "")
+							para.Inline[i] = tx
+						}
+					}
+				}
+				if paraBookmark != "" {
+					para.ID = paraBookmark
+				}
 				lvl := 0
 				if media != nil && media.styles != nil {
 					lvl = media.styles.headingLevel(para.Style)
@@ -1785,6 +1857,7 @@ func parseParagraph(dec *xml.Decoder, footnotes map[string]footnoteParsed, fn ma
 				if lvl > 0 {
 					out = append(out, &core.Heading{
 						Level:  lvl,
+						ID:     para.ID,
 						Inline: para.Inline,
 						Style:  para.Style,
 						Align:  para.Align,
@@ -2783,6 +2856,222 @@ func escapeXMLAttr(s string) string {
 	s = escapeXMLText(s)
 	s = strings.ReplaceAll(s, `"`, "&quot;")
 	return s
+}
+
+// splitMixedOMML 把一个 OMML 片段按顶层 m:r 切分：纯中文 run（连续中文+中文
+// 标点、且无数学结构）输出为普通正文 Text，其余 run 合并成一段 InlineMath。
+// 无中文时原样返回单个 InlineMath（行为与旧实现一致）。
+//
+// 实现按原文片段位置切分（不用内存树重序列化，后者会丢 w:rPr 属性）：
+// ommlToLatex 已把结构转成 LaTeX，这里只对 LaTeX 串按 CJK 段切分，
+// OMML 原文则按顶层 m:r 的原文范围拼回，保证导出直写保真。
+func splitMixedOMML(omml string, display bool) []core.Inline {
+	// 无中文直接原样返回
+	if !hasCJK(omml) {
+		return []core.Inline{&core.InlineMath{Formula: ommlToLatex(omml), OMML: omml, Display: display}}
+	}
+	// 取顶层 m:r 的原文范围 + 其文本（m:t 内容）
+	type seg struct {
+		start, end int // 在 omml 串中的字节范围（含 <m:r>…</m:r>）
+		text       string
+	}
+	dec := xml.NewDecoder(strings.NewReader(omml))
+	dec.Strict = false
+	var segs []seg
+	depth := 0 // oMath 之内深度
+	var cur *seg
+	var inT bool
+	off := 0 // 近似偏移（xml.Decoder 无公开字节偏移；改用 InputOffset 有版本依赖，
+	// 这里用字符串搜索定位）——改为在原始串上顺序扫描 <m:r>…</m:r> 配平。
+	_ = dec
+	_ = off
+	_ = depth
+	_ = cur
+	_ = inT
+	// 原始串扫描：找顶层 <m:r…>…</m:r>（oMath 直接子级）
+	inner := omml
+	// 去掉外层 <m:oMath>…</m:oMath>（或 oMathPara）
+	openEnd := strings.Index(inner, ">")
+	closeStart := strings.LastIndex(inner, "</m:")
+	if openEnd < 0 || closeStart < 0 {
+		return []core.Inline{&core.InlineMath{Formula: ommlToLatex(omml), OMML: omml, Display: display}}
+	}
+	body := inner[openEnd+1 : closeStart]
+	// 顺序扫描顶层元素（深度配平）
+	pos := 0
+	for pos < len(body) {
+		i := strings.Index(body[pos:], "<")
+		if i < 0 {
+			break
+		}
+		i += pos
+		// 读标签名
+		j := i + 1
+		if j < len(body) && body[j] == '/' {
+			pos = j + 1
+			continue
+		}
+		k := j
+		for k < len(body) && (isXMLNameChar(body[k])) {
+			k++
+		}
+		tag := body[j:k]
+		local := tag
+		if c := strings.Index(tag, ":"); c >= 0 {
+			local = tag[c+1:]
+		}
+		if local != "r" {
+			// 非顶层 run（分数/根式等结构）：整体跳过到其闭合标签（配平）
+			end := skipElement(body, i, tag)
+			segs = append(segs, seg{start: i, end: end, text: ""})
+			pos = end
+			continue
+		}
+		end := skipElement(body, i, tag)
+		frag := body[i:end]
+		segs = append(segs, seg{start: i, end: end, text: extractMTText(frag)})
+		pos = end
+	}
+	// 分类：中文 run → Text，其余 → 合并进公式段（保留原文范围拼回）
+	var out []core.Inline
+	var mathStart, mathEnd int // 当前公式段在 body 中的范围
+	flush := func() {
+		if mathEnd <= mathStart {
+			return
+		}
+		om := "<m:oMath>" + body[mathStart:mathEnd] + "</m:oMath>"
+		out = append(out, &core.InlineMath{Formula: ommlToLatex(om), OMML: om, Display: display})
+		mathStart, mathEnd = 0, 0
+	}
+	for _, sg := range segs {
+		if sg.text != "" && isCJKMajority(sg.text) {
+			flush()
+			txt := strings.TrimSpace(sg.text)
+			if txt != "" {
+				out = append(out, core.Text{Content: txt})
+			}
+			continue
+		}
+		if mathEnd == 0 {
+			mathStart = sg.start
+		}
+		mathEnd = sg.end
+	}
+	flush()
+	if len(out) == 0 {
+		return []core.Inline{&core.InlineMath{Formula: ommlToLatex(omml), OMML: omml, Display: display}}
+	}
+	if len(out) == 1 {
+		if _, ok := out[0].(*core.InlineMath); ok {
+			return []core.Inline{&core.InlineMath{Formula: ommlToLatex(omml), OMML: omml, Display: display}}
+		}
+	}
+	return out
+}
+
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if (r >= 0x4e00 && r <= 0x9fff) || (r >= 0x3000 && r <= 0x303f) || (r >= 0xff00 && r <= 0xffef) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCJKMajority(txt string) bool {
+	cjk, total := 0, 0
+	for _, r := range txt {
+		if r == ' ' || r == '\t' || r == '\n' {
+			continue
+		}
+		total++
+		if (r >= 0x4e00 && r <= 0x9fff) || (r >= 0x3000 && r <= 0x303f) || (r >= 0xff00 && r <= 0xffef) {
+			cjk++
+		}
+	}
+	return total > 0 && cjk*100/total >= 60
+}
+
+func isXMLNameChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-'
+}
+
+// skipElement 从 body[i] 的 '<tag' 起返回该元素原文结束位置（配平同名标签）。
+func skipElement(body string, i int, tag string) int {
+	depth := 0
+	pos := i
+	for pos < len(body) {
+		lt := strings.Index(body[pos:], "<")
+		if lt < 0 {
+			return len(body)
+		}
+		lt += pos
+		// 自闭合 <tag/>？
+		gt := strings.Index(body[lt:], ">")
+		if gt < 0 {
+			return len(body)
+		}
+		gt += lt
+		inner := body[lt+1 : gt]
+		selfClose := strings.HasSuffix(strings.TrimSpace(inner), "/")
+		isClose := strings.HasPrefix(inner, "/")
+		name := strings.Fields(strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(inner, "/")), "/"))[0]
+		_ = isClose
+		head := strings.TrimPrefix(inner, "/")
+		head = strings.TrimSpace(head)
+		if strings.HasPrefix(head, tag+" ") || head == tag || strings.HasPrefix(head, tag+"/") || (!isClose && (head == tag)) {
+			_ = name
+		}
+		if isClose {
+			if head == tag {
+				depth--
+				if depth == 0 {
+					return gt + 1
+				}
+			}
+		} else if !selfClose {
+			// 计数同名开始标签
+			nm := head
+			if sp := strings.IndexAny(nm, " \t/>"); sp >= 0 {
+				nm = nm[:sp]
+			}
+			if nm == tag {
+				depth++
+			}
+		}
+		pos = gt + 1
+	}
+	return len(body)
+}
+
+// extractMTText 提取 m:r 片段中的全部 m:t 文本内容（拼接）。
+func extractMTText(frag string) string {
+	var sb strings.Builder
+	rest := frag
+	for {
+		i := strings.Index(rest, "<m:t")
+		if i < 0 {
+			break
+		}
+		gt := strings.Index(rest[i:], ">")
+		if gt < 0 {
+			break
+		}
+		gt += i
+		// 自闭合 <m:t/> 无文本
+		if gt > i && rest[gt-1] == '/' {
+			rest = rest[gt+1:]
+			continue
+		}
+		closeIdx := strings.Index(rest[gt:], "</m:t>")
+		if closeIdx < 0 {
+			break
+		}
+		closeIdx += gt
+		sb.WriteString(rest[gt+1 : closeIdx])
+		rest = rest[closeIdx:]
+	}
+	return sb.String()
 }
 
 // ommlToLatex 将 OMML 片段转为 LaTeX。失败返回空字符串。

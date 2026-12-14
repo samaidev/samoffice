@@ -173,9 +173,13 @@ export const schema = new Schema({
         // 缩进：以「字符」为单位（em），与 MS Word 一致。
         // indentLeft/right 以 em 存储（Word 的“左侧/右侧”用字符），
         // indent 档位 * 2em；firstLine/hanging 用 em（首行/悬挂缩进按字符计）。
-        if (a.indentLeft) s.push(`margin-left: ${a.indentLeft}em`)
-        else if (a.indent > 0) s.push(`margin-left: ${a.indent * 2}em`)
-        if (a.indentRight) s.push(`margin-right: ${a.indentRight}em`)
+        // 负缩进会把段落盒撑出正文区（Word 允许负右缩进延伸进页边距）——
+        // 纸张四角是硬边界，渲染时钳到 0；原始负值仍留在 attrs 里，保存时
+        // 照常回写 docx，不影响往返保真。
+        const indL = Math.max(0, a.indentLeft || (a.indent > 0 ? a.indent * 2 : 0))
+        const indR = Math.max(0, a.indentRight || 0)
+        if (indL) s.push(`margin-left: ${indL}em`)
+        if (indR) s.push(`margin-right: ${indR}em`)
         if (a.firstLine) s.push(`text-indent: ${a.firstLine}em`)
         if (a.hanging) s.push(`text-indent: -${a.hanging}em; margin-left: ${a.hanging}em`)
         if (a.spaceBefore > 0) s.push(`margin-top: ${a.spaceBefore}pt`)
@@ -291,8 +295,10 @@ export const schema = new Schema({
           else if (k === 'multiple') s.push(`line-height: ${a.lineSpacingValue || 1}`)
           else if (k === 'exact' || k === 'atLeast') s.push(`line-height: ${a.lineSpacingValue}pt`)
         }
-        if (a.indentLeft) s.push(`margin-left: ${a.indentLeft}px`)
-        if (a.indentRight) s.push(`margin-right: ${a.indentRight}px`)
+        const indLh = Math.max(0, a.indentLeft || 0)
+        const indRh = Math.max(0, a.indentRight || 0)
+        if (indLh) s.push(`margin-left: ${indLh}px`)
+        if (indRh) s.push(`margin-right: ${indRh}px`)
         if (a.firstLine) s.push(`text-indent: ${a.firstLine}px`)
         if (a.hanging) s.push(`text-indent: -${a.hanging}px; margin-left: ${a.hanging}px`)
         if (a.spaceBefore > 0) s.push(`margin-top: ${a.spaceBefore}pt`)

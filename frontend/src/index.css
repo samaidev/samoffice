@@ -1228,6 +1228,19 @@ table td, table th {
    注：行级断点已改为 display:block 零高，margin 归零时仍不产生额外行盒，
    因此测量坐标与断点完全退化。
    Supervisor FIX 2026-10-07 */
+/* 段落/标题盒不越出正文区右界：负 margin-right（Word 负右缩进）会把
+   auto 宽的块盒撑到正文区之外；max-width:100% 是最后一道兜底
+   （schema toDOM 已在写样式时把负缩进钳到 0）。 */
+.ProseMirror p,
+.ProseMirror h1,
+.ProseMirror h2,
+.ProseMirror h3,
+.ProseMirror h4,
+.ProseMirror h5,
+.ProseMirror h6 {
+  max-width: 100%;
+}
+
 .pg-measuring .pg-brk {
   margin-top: 0 !important;
 }
@@ -1717,7 +1730,48 @@ ol.ref-list > li::before {
      二分定位），未根治 —— 本条 contain 才是层爆炸的真正阻断。 */
   contain: layout style paint;
 }
-.sam-math-inline { display: inline-block; margin: 0 2px; vertical-align: middle; text-align: left; }
+/* 行内公式必须真正“行内”：.sam-math 的 display:block/width:100%/padding/
+   border/background 是为块级公式设计的，旧版行内公式只覆盖了 display，
+   其余属性仍生效 —— 每个小公式（如 ei、KE）独占一整行，图目录/表目录
+   以及正文一句话被拆成多行，页面内容被顶出纸张四角。
+   这里把行内公式恢复为紧凑内联盒。 */
+.sam-math-inline {
+  display: inline-block;
+  width: auto;
+  /* 真·长公式（如带求和上下限的一行推导）宽度可超过正文区：框内横向滚动，
+     不越出纸张右直角。max-width:none 会让单个原子节点撑穿页面。 */
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  margin: 0 2px;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  text-align: left;
+  vertical-align: middle;
+  contain: none;
+  overflow: visible;
+}
+/* 表格内容不越出纸张右边界：docx 单元格里常有无空格的长串
+   （如参数列表 M=13000;P=0.95;...）。浏览器不会在长串内折行，
+   自动布局表格的最小宽度被撑到页宽之外 —— 整张表溢出纸张右直角。
+   允许在任意字符处断行，宽度回到正文区以内。 */
+.ProseMirror table.pm-table {
+  max-width: 100%;
+}
+.ProseMirror table.pm-table td,
+.ProseMirror table.pm-table th {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+/* 块级公式过宽时在公式框内横向滚动，不越出纸张右边界 */
+.sam-math:not(.sam-math-inline) {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
 .sam-math-error { color: #dc2626; font-family: monospace; }
 /* round24：公式节点选中态（NodeSelection selectNode 高亮）—— 选中后功能区字号/字体才可作用于公式 */
 .sam-math-selected { outline: 2px solid var(--color-primary); outline-offset: 1px; border-radius: 4px; }

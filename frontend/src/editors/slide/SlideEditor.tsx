@@ -689,6 +689,9 @@ const SlideThumb = memo(function SlideThumb({ slide, width, aspect = 454 / 808, 
               alignItems: sh.vAlign === 'top' ? 'flex-start' : sh.vAlign === 'bottom' ? 'flex-end' : 'center',
               justifyContent: sh.vAlign === 'top' ? 'flex-start' : sh.vAlign === 'bottom' ? 'flex-end' : 'center',
               textAlign: (sh.textAlign || 'left') as any,
+              // round85：内边距保持统一 6px —— 实测把右内边距从 3 改到 16px，
+              // 断行完全不变（width 是内容宽，内边距加在外面），可见余下差异
+              // 来自西文/项目符号宽度，不是内边距。保持与 LibreOffice 同一框宽。
               padding: 6, overflow: 'hidden',
               background: bg,
               backgroundSize: bg.startsWith('url') ? 'cover' : undefined,
@@ -851,35 +854,10 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
     const SX = 6464 / pageW // 808px 宽 = 6464 单位 (x/8)；等比坐标 x/y 同尺度
     // 字号 pt → 画布 px（与几何同比例）
     const ptToPxExact = (pt: number) => pt * 914400 * 808 / (72 * pageW)
-    const ptToPxFat = (pt: number) => ptToPxExact(pt) * 1.028 // round83：见下方 uniform20 说明
-    const ptToPx = (pt: number) => Math.round(ptToPxExact(pt))
-    // round81：整段统一 20pt（本模板正文主字号）的文本框用精确 px 字号 ——
-    // 20pt 实际是 22.44px，取整成 22px 后每行多排约一个字，第 21 页正文
-    // 因此比 LibreOffice 少一行（2 行 vs 3 行）。
-    // 其它字号、以及混排字号的文本框（如第 22 页 10pt/20pt 混排）仍保持取整，
-    // 换行与之前完全一致。
-    // round82：再收窄 —— 只对“多空行分隔的正文块”（≥2 个空段）生效。
-    // 目的是让第 21 页正文恢复 3 行、与 LibreOffice 一致，同时不动其它页：
-    // 表格单元格、图形内整段 20pt 文字、单行／双段文字块仍取整。
-    // 空段阈值是按本模板正文块结构定的：第 21 页 3 个空段，第 12、33 页
-    // 同字号文字块只有 1 个空段，因此不会被改到。
-    // round83：精确字号下第 21 页正文块已恢复 3 行，但断行仍比
-    // LibreOffice 晚一个字（末行是’大。’，LO 是’越大。’）。实测浏览器
-    // 与 LO 每字前进宽的差随行长变化，倍数由逐行量测试出：1.012/1.018
-    // 时每行仍多排 30 字，1.024 時第二行退回，1.03 时第二段第二行
-    // 少一字（28 字、末行’间越大。’）；1.028 时两段断行都与 LO 一致
-    //（第一行 29 字、第一段末行 13 字、第二段三行 29/29/3 字）。
-    // 注：先前一版注释误把’29×21.76≈631 < 670.2（可用宽）’写成
-    //’超过框宽’，那版函数并未应用 1.012 倍数，实测字号仍是精确值
-    // 22.4444px。
-    const uniform20 = (s: SlideShape) => {
-      const sizes = new Set<number>()
-      if (s.sizePt) sizes.add(s.sizePt)
-      for (const p of s.paras || []) for (const r of p.runs || []) if (r.sizePt) sizes.add(r.sizePt)
-      if (sizes.size !== 1 || !sizes.has(20)) return false
-      const blanks = (s.paras || []).filter((p) => (p.runs || []).every((r) => !(r.text || '').trim())).length
-      return blanks >= 2
-    }
+    // round84：字号不再取整 —— 20pt 实测应为 22.444px，取整成 22px 后
+    // 每字少 0.44px，一行三十字就宽差 13px，导致每行多挤一个字、整页
+    // 比 LibreOffice 少一行。直接使用精确 px 与 LibreOffice 一致。
+    const ptToPx = (pt: number) => ptToPxExact(pt)
     // PPTX prstGeom → 内部形状类型（含流程图形状，与 SHAPE_CLIP/prstGeom 写盘映射对应）
     const GEOM_MAP: Record<string, string> = {
       ellipse: 'ellipse', roundRect: 'roundRect', triangle: 'triangle',
@@ -900,7 +878,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
     }
     return shapes.map((s) => {
       const isPic = s.kind === 'pic'
-      const toPx = uniform20(s) ? ptToPxFat : ptToPx
+      const toPx = ptToPx
       const fill = isPic && s.img ? `url("${s.img}")` : (s.fill || '')
       const paras = (s.paras || []).map((p) => ({
         align: p.align,
