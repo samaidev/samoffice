@@ -120,7 +120,18 @@ export function createPaginationPlugin(
   // 值附带测量时的布局宽（clientWidth），宽变（缩放/边距变化）即失效。
   // 打开大文档时 heal/校验轮的重复重算不再对每张表逐行 rect。
   const subTopsCache = new Map<any, { w: number; tops: { top: number; h: number }[] }>()
-  const measureLineTops = (el: HTMLElement, blockFrom: number, nodeKey?: any): { offset: number; top: number; height: number }[] => {
+  // 行内原子/NodeView 元素：其内部 DOM（如 KaTeX 文本）不属于正文文本，
+  // 既不计入字符偏移，也不参与行首测量。
+  const isAtomDom = (n: Node): boolean => {
+    if (n.nodeType !== Node.ELEMENT_NODE) return false
+    const e = n as HTMLElement
+    const cl = e.classList
+    if (cl && (cl.contains('sam-math') || cl.contains('ProseMirror-widget') || cl.contains('pg-linebreak'))) return true
+    if (e.getAttribute('contenteditable') === 'false') return true
+    const t = e.tagName
+    return t === 'IMG' || t === 'BR' || t === 'SVG'
+  }
+  const measureLineTops = (el: HTMLElement, blockFrom: number, nodeKey?: any, view?: EditorView): { offset: number; top: number; height: number }[] => {
     const cacheW = el.clientWidth
     if (nodeKey) {
       const hit = lineTopsCache.get(nodeKey)
@@ -164,8 +175,18 @@ export function createPaginationPlugin(
                 const top = rect.top - elTop
                 // 行首：比“已见最大行顶”明显下移（>1px）即认为是新的一行
                 if (res.length === 0 || top > lastTop + 1) {
-                  res.push({ offset: charOffset + i, top, height: rect.height || 0 })
-                  lastTop = top
+                  // 偏移量必须是文档位置（PM offset），不能用纯文本字符数：
+                  // 段落里夹行内公式等原子节点时，旧算法按 KaTeX 文本累计字符数，
+                  // 会算出越界位置，断点 widget 被 ProseMirror 提升到文档顶层，
+                  // 顶层 DOM 多出一个子元素 → 分页模型与 DOM 配对从此错位。
+                  let off: number | null = charOffset + i
+                  if (view) {
+                    try { off = view.posAtDOM(node, i) - (blockFrom + 1) } catch { off = null }
+                  }
+                  if (off !== null) {
+                    res.push({ offset: off, top, height: rect.height || 0 })
+                    lastTop = top
+                  }
                 } else if (top > lastTop) {
                   lastTop = top
                 }
@@ -176,13 +197,9 @@ export function createPaginationPlugin(
         }
         charOffset += text.length
       } else {
-        // 跳过分页 widget 自身，它不是正文字符，不参与行首判定与字符偏移累计
-        if (
-          node.nodeType === Node.ELEMENT_NODE &&
-          (node as HTMLElement).classList?.contains('pg-linebreak')
-        ) {
-          return
-        }
+        // 跳过行内原子/分页 widget 自身（公式 KaTeX 文本等不是正文字符，
+        // 不参与行首判定与字符偏移累计）
+        if (isAtomDom(node)) return
         for (const c of Array.from(node.childNodes)) {
           walk(c)
           // 原子/元素子节点后强制续测：下一个文本节点首字必测（公式/图片
@@ -223,33 +240,33 @@ export function createPaginationPlugin(
       const per = m.pageContentPerPage
       if (!per || per <= 0) return
       const dom = view.dom as HTMLElement
-      const children = Array.from(dom.children) as HTMLElement[]
       const topCount = view.state.doc.childCount
-      // 结构不一致时放弃分页，避免错位。
-      // 但必须留下诊断痕迹：NodeView（如 footnote_section）可能在某些状态下改变
-      // 顶级 DOM 结构，使本分支持续命中 —— 分页引擎整体“静默死亡”，装饰与纸张层
-      // 永久停留旧值（表现为内容/纸张错位且不再更新）。输出 PAGINATION_SKIP 便于定位。
-      if (children.length !== topCount) {
+      // 收集顶级块的位置、节点与其 DOM 元素。
+      // 关键：用 view.nodeDOM(from) 逐个配对，绝不用 dom.children 下标配对 ——
+      // 顶层若出现额外 DOM 元素（如被 ProseMirror 提升到顶层的行级断点 widget），
+      // 下标配对会从该处起整体错位，块高/块顶全部张冠李戴，后续所有分页失效。
+      const froms: number[] = []
+      const nodes: any[] = []
+      const children: HTMLElement[] = []
+      let domOk = true
+      view.state.doc.forEach((node, from) => {
+        froms.push(from)
+        nodes.push(node)
+        const el = view.nodeDOM(from) as HTMLElement | null
+        if (!el || el.nodeType !== 1) domOk = false
+        else children.push(el)
+      })
+      if (!domOk || children.length !== topCount) {
         try {
           const skipSig = children.length + '/' + topCount
           if (skipSig !== lastSkipSig) {
             lastSkipSig = skipSig
-            const kinds = children.map((c) => (c as HTMLElement).className || (c as HTMLElement).tagName).join(',')
             const goS = (window as any).go?.main?.App
-            if (goS?.LogError) goS.LogError('PAGINATION_SKIP dom=' + children.length + ' doc=' + topCount + ' kinds=' + kinds.slice(0, 400))
+            if (goS?.LogError) goS.LogError('PAGINATION_SKIP mapped=' + children.length + ' doc=' + topCount)
           }
         } catch { /* ignore */ }
         return
       }
-
-      // 收集顶级块的位置与节点
-      const froms: number[] = []
-      const nodes: any[] = []
-      view.state.doc.forEach((node, from) => {
-        froms.push(from)
-        nodes.push(node)
-      })
-      if (froms.length !== children.length) return
 
       const K = children.length
 
@@ -357,7 +374,7 @@ export function createPaginationPlugin(
       // 现在按需测量：块完整落在一页内时完全跳过。
       const lineTops: ({ offset: number; top: number; height: number }[] | null)[] = children.map(() => null)
       const getLineTops = (k: number) => {
-        if (!lineTops[k]) lineTops[k] = measureLineTops(children[k], froms[k], nodes[k])
+        if (!lineTops[k]) lineTops[k] = measureLineTops(children[k], froms[k], nodes[k], view)
         return lineTops[k] as { offset: number; top: number; height: number }[]
       }
 
@@ -539,11 +556,21 @@ export function createPaginationPlugin(
                 rowBreaks.push({ pos: info.pos, size: info.size, mt: rowShift[si], isTable: true })
               }
             } else {
-              // 列表条目：只给发生跨页的条目注入 margin-top 增量
+              // 列表条目：只给发生跨页的条目注入 margin-top 增量。
+              // 与块级断同口径补“自然间距”natGap：Decoration margin-top 会替换
+              // 条目自身的上边距并和相邻边距折叠（实测 li 间自然间距 12px），
+              // 旧写法只注入增量 inc，实际位移少 natGap，每个断点亏 10~12px，
+              // 沿长文档逐页累积 → 后面的页整体上浮、正文探入上一页下边距（越界）。
               const prev = si > 0 ? rowShift[si - 1] : 0
               const inc = rowShift[si] - prev
               if (inc > 0) {
-                rowBreaks.push({ pos: info.pos, size: info.size, mt: inc, isTable: false })
+                let gap: number
+                if (si > 0) gap = Math.max(0, subs[si].top - (subs[si - 1].top + subs[si - 1].h))
+                else {
+                  const prevNatBottom = k > 0 ? cumTop[k - 1] + children[k - 1].offsetHeight : 0
+                  gap = Math.max(0, cumTop[k] - prevNatBottom) + subs[0].top
+                }
+                rowBreaks.push({ pos: info.pos, size: info.size, mt: inc + gap, isTable: false })
               }
             }
           }
@@ -556,7 +583,10 @@ export function createPaginationPlugin(
           blockPage[k] = lastSubPage
           contentMaxY = Math.max(contentMaxY, renderedSubBottom)
           if (isTable && subShift > 0) {
-            tablePad.set(froms[k], subShift)
+            // 与列表/块级断同口径：margin-bottom 会替换表格自然下边距，
+            // 须补上表格后的自然间距 natGap，否则每个断页表格亏 natGap px（累积上浮）。
+            const nextNatGap = k + 1 < K ? Math.max(0, cumTop[k + 1] - (cumTop[k] + children[k].offsetHeight)) : 0
+            tablePad.set(froms[k], subShift + nextNatGap)
             // 逐格边框归一化：仅在表格真正发生跨页时应用（未跨页表格保持 collapse 视觉）。
             // - 非末列单元格：去 border-right（右侧线由右邻格的 border-left 提供）
             // - 非段尾行单元格：去 border-bottom（下方线由下一行格的 border-top 提供）
@@ -864,6 +894,12 @@ export function createPaginationPlugin(
       for (const p of lineBreaks) {
         // 行级断点位置必须落在文档内部且合法（否则 Decoration 会崩溃导致整个分页失效）
         if (p < 1 || p > docSize) continue
+        // 且必须落在某个文本块内部：落在顶层块边界上的 widget 会被 ProseMirror
+        // 提升为 view.dom 的直接子元素，既破坏顶层 DOM 结构又可能让断点不生效。
+        // 兜底交由下一块的块级断处理（跳过本条即可）。
+        try {
+          if (!view.state.doc.resolve(p).parent.isTextblock) continue
+        } catch { continue }
         const mt = breakMargin.get(p) || 0
         decos.push(
           Decoration.widget(
@@ -1135,46 +1171,63 @@ export function createPaginationPlugin(
         return r > per2 + 0.5 && r < step2 - 0.5
       }
       const domTop = (view.dom as HTMLElement).getBoundingClientRect().top
-      const fixes: { pos: number; mt: number; block?: boolean }[] = []
+      const fixes: { pos: number; mt: number; block?: boolean; add?: boolean }[] = []
+      // 只纠偏“页首块”的漂移：真正落在页顶的断点偏差通常只有几~几十 px。
+      // 带 pg-brk 但位于页内的块（如行内推下/段内断）偏差可达几百 px，不能动。
+      const SNAP_MAX = 60
+      // 顶级块 → 文档位置映射（用 nodeDOM 配对，避免 DOM 下标错位）
+      const kidNodes: HTMLElement[] = []
+      const kidPos: number[] = []
+      view.state.doc.forEach((node, from) => {
+        const el = view.nodeDOM(from) as HTMLElement | null
+        if (el && el.nodeType === 1) { kidNodes.push(el); kidPos.push(from) }
+      })
+      const kidIndex = new Map<HTMLElement, number>()
+      kidNodes.forEach((el, i) => kidIndex.set(el, i))
+      // 按文档顺序累计修正量：前一个断点的修正会整体平移其后所有内容，
+      // 后一个断点的偏差必须按“平移后”的位置算，否则会重复修正/过冲。
+      const cumShiftAt = new Array<number>(kidNodes.length).fill(0)
+      let cumShift = 0
+      for (let i = 0; i < kidNodes.length; i++) {
+        const el = kidNodes[i]
+        const bt = (el.getBoundingClientRect().top - domTop) / z2
+        if (el.classList.contains('pg-brk')) {
+          // 块级断点：渲染顶应落在页顶。正向模型对分页符/标题/列表条目的边距折叠
+          // 估算有 4~20px 级小误差，沿长文档累积（实测上百 px）→ 内容逐页上浮
+          // 探入上一页下边距（越出四角直角）。这里按 DOM 实况闭环纠偏。
+          const want = Math.round((bt + cumShift) / step2) * step2
+          const diff = want - (bt + cumShift)
+          if (Math.abs(diff) > 1.5 && Math.abs(diff) < SNAP_MAX) {
+            const curMt = parseFloat(el.style.marginTop) || 0
+            fixes.push({ pos: kidPos[i], mt: Math.max(0, curMt + diff), block: true })
+            cumShift += diff
+          }
+        } else if (inBlank(bt + cumShift)) {
+          // 漏断块（无 pg-brk 装饰，块顶落在页间空白带）：推到下一页内容区顶
+          const want = Math.ceil((bt + cumShift) / step2) * step2
+          const diff = want - (bt + cumShift)
+          if (diff > 0.5 && diff < step2) {
+            fixes.push({ pos: kidPos[i], mt: diff, block: true, add: true })
+            cumShift += diff
+          }
+        }
+        cumShiftAt[i] = cumShift
+      }
+      // 行级断点 widget：按所在块累计修正后的位置对齐到页顶
       const widgets = Array.from(view.dom.querySelectorAll('.pg-linebreak')) as HTMLElement[]
       for (const w of widgets) {
-        // widget 渲染顶（视觉 px → 布局 px）
         const wt = (w.getBoundingClientRect().top - domTop) / z2
-        // 断点应落在的页（widget 下方的行顶 = 本轮测量）
-        const pg = Math.round(wt / step2)
-        const wantTop = pg * step2
-        const diff = wantTop - wt
-        if (Math.abs(diff) > 1.5 && Math.abs(diff) < step2) {
-          // 修正该断点：mt 调整 diff（widget 当前 margin 已含在渲染位置里）
+        let topEl: HTMLElement | null = w.parentElement
+        while (topEl && topEl.parentElement !== view.dom) topEl = topEl.parentElement
+        const idx = topEl ? kidIndex.get(topEl) : undefined
+        const cs = idx !== undefined ? cumShiftAt[idx] : 0
+        const wantTop = Math.round((wt + cs) / step2) * step2
+        const diff = wantTop - (wt + cs)
+        if (Math.abs(diff) > 1.5 && Math.abs(diff) < SNAP_MAX) {
           const curMt = parseFloat(w.style.marginTop) || 0
           const pos = (w as any).__pgPos
           if (typeof pos === 'number') fixes.push({ pos, mt: Math.max(0, curMt + diff) })
         }
-      }
-      // round31 补漏：扫描全部顶级块 —— 任何【块顶】落在页间空白带
-      // 且该块无断页装饰的，直接按 DOM 实况补 margin 推到下一页顶。
-      // （正向计算的 cumTop 误差在长文档 + zoom≠100% 下累积 ~百 px，
-      //   漏断的块靠这个 DOM 实况兜底闭环。）
-      if (round < 3) {
-        const kids = Array.from(view.dom.children) as HTMLElement[]
-        kids.forEach((el, k) => {
-          if (fixes.length > 8) return
-          const bt = (el.getBoundingClientRect().top - domTop) / z2
-          if (!inBlank(bt)) return
-          // 已有断页装饰的块跳过（widget 修正已覆盖）
-          if (el.classList.contains('pg-brk')) return
-          // 块顶在空白带 → 推到下一页内容区顶
-          const nextPage = Math.ceil(bt / step2)
-          const want = nextPage * step2
-          const addMt = want - bt
-          if (addMt > 0.5 && addMt < step2) {
-            // DOM 块 → PM pos：view.posAtDOM 的块级定位
-            try {
-              const posInfo = view.posAtDOM(el, 0)
-              if (posInfo >= 1) fixes.push({ pos: posInfo - 1, mt: addMt, block: true } as any)
-            } catch { /* 跳过不可定位块 */ }
-          }
-        })
       }
       // 校验轮上限 2：原 4 轮意味着最坏 5 次全量 DOM 扫描 + 4 次 dispatch
       // 叠加在打开首屏上（longtask 实测）。正向计算误差靠第 1 轮修正即可收敛，
@@ -1196,22 +1249,27 @@ export function createPaginationPlugin(
                 ;(s as any).__pgPos = d.from
                 return Decoration.widget(d.from, () => s, { side: -1, marks: [], mt: fix.mt } as any)
               }
-            } else if (fixes.some(f => f.block && f.pos === d.from)) {
+            } else if (fixes.some(f => f.block && f.pos === d.from && !f.add)) {
               // 块级 node 装饰：直接替换为修正后的 margin。
               // 注意 fix.mt = 目标页顶 - 当前渲染位置 —— 已包含旧 margin
               // 的效果，再叠加 oldMt 会双重推下（r31 回程 zoom 缩小实测
               // bad=10 的根因）。替换而非累加。
-              const fix = fixes.find(f => f.block && f.pos === d.from)!
+              // 保留该块原有的内联样式（对齐/break-after 等），只改 margin-top。
+              const fix = fixes.find(f => f.block && f.pos === d.from && !f.add)!
+              const attrs: any = (t && t.attrs) || {}
+              const oldStyle = String(attrs.style || '')
+              let style = oldStyle.replace(/(^|;)\s*margin-top\s*:\s*[^;]*/i, '$1 margin-top: ' + fix.mt + 'px')
+              if (!/margin-top/i.test(style)) style = (style ? style.replace(/;?\s*$/, ';') : '') + ' margin-top: ' + fix.mt + 'px'
               return Decoration.node(d.from, d.to, {
-                style: 'margin-top: ' + fix.mt + 'px',
-                class: ((t && t.attrs && t.attrs.class) || 'pg-brk'),
+                style,
+                class: attrs.class || 'pg-brk',
               })
             }
             return d
           })
           // 无既有装饰可叠加的块级修正（漏断块）：新增 node 装饰
           for (const f of fixes) {
-            if (!f.block) continue
+            if (!f.block || !f.add) continue
             if (next.some((d: any) => d.from === f.pos)) continue
             try {
               const node = view.state.doc.nodeAt(f.pos)
@@ -1280,7 +1338,8 @@ export function createPaginationPlugin(
           const dom2 = editorView.dom as HTMLElement
           const domTop2 = dom2.getBoundingClientRect().top
           let needFix = false
-          const kids = Array.from(dom2.children) as HTMLElement[]
+          const kids = (Array.from(dom2.children) as HTMLElement[])
+            .filter((el) => !el.classList.contains('ProseMirror-widget'))
           for (const el of kids) {
             // round42：跳过带 .pg-brk（块级断）的块 —— 它们已被块级断
             // 正确放置到页顶，但段落块盒的行盒 leading（半行距，实测 ~6px）
