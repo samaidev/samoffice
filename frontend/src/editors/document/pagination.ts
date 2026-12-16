@@ -100,26 +100,31 @@ export function createPaginationPlugin(
   }
 
   // 测量可拆块（段落/标题/代码块）内部“行首”位置：
-  // 返回 [{offset, top}]，offset 为块内字符偏移（用于换算文档 pos），
+  // 返回 [{offset, top, height}]，offset 为块内字符偏移（用于换算文档 pos），
   // top 为该行首相对块顶的像素（布局像素，未缩放，与 naturalTop 同坐标系）。
   //
-  // 性能：旧实现对每块的每个字符调一次 getBoundingClientRect —— 浏览器对
-  // 每个查询都做布局失效校验，整篇 1210 块 / 10 万余字符必然是秒级卡顿
-  // （主线程 longtask 实测 16s+）。两处优化：
-  // 1) 只对"行首候选字符"测 rect：段首、以及前一字符是换行特征
-  //    （空格/制表/连字符/中文/标点紧接）的位置——行折行只可能发生在这类
-  //    位置之后；块内同一行连续字符 top 不变，无需逐字测。偏移量仍按完整
-  //    文本累计（charOffset 照常推进），KaTeX 等原子节点不产生文本节点、
-  //    不贡献字符偏移（与旧实现一致，原子节点在 DOM 里是单个元素）。
-  // 2) 按 (节点 key, 布局宽) 缓存行表：文档内容/页面几何未变时，同块的
-  //    行表在增量编辑、校验轮、heal 重算之间可复用。key = 块节点引用
-  //    （PM 节点不可变，内容一变就是新引用，天然失效）；布局宽 = clientWidth
-  //    （缩放/改边距后宽变即失效）。缓存上限 4096 条，超限整体清空。
+  // round46 根因修复（用户报告：仍有整行越出页面下直角 7~25px）：
+  // 旧实现按“折行候选字符”（空格 / 连字符 / CJK 之后）逐字采样 rect，
+  // 只有这些位置才会被记录成一行。但浏览器实际折行还可能发生在：
+  //   - 拉丁长词内部（word-break / overflow-wrap 断词）、
+  //   - 紧跟在行内原子（公式 / 图片 / 脚注引用）之后、
+  //   - 段内显式换行 (<br>) 之后、
+  // 这些行首永远测不到 → 行表少一行 → 断点被插到【下一行】行首，
+  // 导致整行越出下直角（实测页 76/92/112 分别越界 18/7/25px，恰为一个行高）。
+  // 现改为直接读取浏览器排版出的【全部行盒】：对每个文本节点用
+  // Range.getClientRects() 取它的每个行内片段（一次布局查询 / 节点，不是
+  // 一次 / 字符，性能优于旧采样法），再按行聚类、用 posAtCoords 把行盒
+  // 映射回 PM 位置。行盒即排版真值，不存在采样遗漏
+  // （对应 LibreOffice SwTextFrame::GetLine 逐行走行的做法）。
+  //
+  // 缓存：按 (节点 key, 布局宽) 缓存行表，文档/几何未变时在增量编辑、
+  // 校验轮、heal 重算之间复用。key = 块节点引用（PM 节点不可变，内容一变
+  // 即新引用，天然失效）；布局宽 = clientWidth（缩放/改边距后失效）。
   const lineTopsCache = new Map<any, { w: number; rows: { offset: number; top: number; height: number }[] }>()
   // 子块几何缓存（表格行/列表条目）：key = 块节点引用（内容变更即新引用失效），
   // 值附带测量时的布局宽（clientWidth），宽变（缩放/边距变化）即失效。
   // 打开大文档时 heal/校验轮的重复重算不再对每张表逐行 rect。
-  const subTopsCache = new Map<any, { w: number; tops: { top: number; h: number }[] }>()
+  const subTopsCache = new Map<any, { w: number; sep: boolean; tops: { top: number; h: number }[] }>()
   // 行内原子/NodeView 元素：其内部 DOM（如 KaTeX 文本）不属于正文文本，
   // 既不计入字符偏移，也不参与行首测量。
   const isAtomDom = (n: Node): boolean => {
@@ -137,85 +142,141 @@ export function createPaginationPlugin(
       const hit = lineTopsCache.get(nodeKey)
       if (hit && hit.w === cacheW) return hit.rows
     }
+    const blockH = el.offsetHeight
     const res: { offset: number; top: number; height: number }[] = []
-    const elTop = el.getBoundingClientRect().top
-    let charOffset = 0
-    const range = document.createRange()
-    // 需要测 rect 的字符谓词：行首只可能出现在这些字符处或其后首字符处。
-    const isWrapCand = (ch: string): boolean => {
-      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '-' || ch === '\u00a0') return true
-      const c = ch.charCodeAt(0)
-      // CJK / 中文标点：其后任意位置都可能折行（旧逐字测量的覆盖面）
-      return (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)
+    const cacheAndReturn = (rows: { offset: number; top: number; height: number }[]) => {
+      if (nodeKey) {
+        if (lineTopsCache.size > 4096) lineTopsCache.clear()
+        lineTopsCache.set(nodeKey, { w: cacheW, rows })
+      }
+      return rows
     }
-    // 记录“已见过的最大行顶”，用它而非 res 末项做比较：
-    // 若某个字符 rect 异常（空 rect / 折行空格返回 0），不会把基准拉坏，
-    // 从而避免“只测出 1 行”导致整段永不断行、文字冲出下直角。
-    let lastTop = Number.NEGATIVE_INFINITY
-    let walkPrevCand = true // 开头视作候选 → 首字符必测
+    // 无 view（无法把 DOM 行盒映射回文档位置）时退化为“整块一行”：
+    // 牺牲行级拆分，但绝不产生落在错误位置的断点。
+    if (!view) return cacheAndReturn(blockH > 0 ? [{ offset: 0, top: 0, height: blockH }] : [])
+
+    const elTop = el.getBoundingClientRect().top
+    // 块内容区间（PM 绝对 pos）：断点只能落在 (innerFrom, innerTo) 内。
+    const blk = (() => { try { return view.state.doc.nodeAt(blockFrom) } catch { return null } })()
+    const innerFrom = blockFrom + 1
+    const innerSize = blk ? blk.content.size : 0
+    const innerTo = innerFrom + innerSize
+    const normOffset = (p: number): number | null => {
+      if (!blk || innerSize <= 0) return null
+      if (p < innerFrom || p > innerTo) return null
+      return p - innerFrom
+    }
+    // 行内文本与行内原子的“行内片段矩形”（客户端像素，行盒真值）。
+    type Cand = { offset: number; top: number; bottom: number }
+    const cands: Cand[] = []
+    const range = document.createRange()
+    // 行距（用于行聚类与行首索引二分的容差）
+    const cs = getComputedStyle(el)
+    let pitch = parseFloat(cs.lineHeight)
+    if (!(pitch > 0)) pitch = (parseFloat(cs.fontSize) || 16) * 1.4
+    // 行片段 → 文本节点内字符索引：二分查找首个“字符矩形顶 >= 该行顶”的字符。
+    // 纯几何映射，不依赖视口：posAtCoords 走 elementFromPoint/caretFromPoint，
+    // 对滚动到视口外的段落（长文档绝大多数内容）拿不到或拿错位置；
+    // 也不依赖字符分类（长英文词内折行、行内原子后换行都能定位）。
+    const lineStartIndex = (tn: Text, lineTopRel: number): number => {
+      const len = tn.length
+      const th = lineTopRel - pitch * 0.5
+      let lo = 0
+      let hi = len
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        range.setStart(tn, mid)
+        range.setEnd(tn, Math.min(mid + 1, len))
+        const r = range.getBoundingClientRect()
+        // 零宽/零高字符（软连字符、零宽空格等）不参与“行顶”判定
+        if (!(r.height > 0 && r.width > 0)) { lo = mid + 1; continue }
+        if (r.top - elTop >= th) hi = mid
+        else lo = mid + 1
+      }
+      return Math.min(lo, len)
+    }
+    const pushTextRect = (tn: Text, rect: DOMRect) => {
+      if (!(rect.height > 0 && rect.width > 0)) return
+      let pos: number | null = null
+      try { pos = view.posAtDOM(tn, lineStartIndex(tn, rect.top - elTop)) } catch { pos = null }
+      const off = pos === null ? null : normOffset(pos)
+      if (off === null) return
+      cands.push({ offset: off, top: rect.top - elTop, bottom: rect.bottom - elTop })
+    }
+    const pushAtomRect = (rect: DOMRect, pos: number | null) => {
+      if (!(rect.height > 0 && rect.width > 0)) return
+      const off = pos === null ? null : normOffset(pos)
+      if (off === null) return
+      cands.push({ offset: off, top: rect.top - elTop, bottom: rect.bottom - elTop })
+    }
     const walk = (node: Node) => {
       if (node.nodeType === Node.TEXT_NODE) {
-        const text = node.textContent || ''
-        // prevCand = 上一个已测字符是否在候选集（候选字符之后下一字符可能是新行首）。
-        // 首个字符（i===0）一律测（块首行）。块中一段连续纯 Latin 字符只测段首
-        // + 候选后第一个字符。如遇原子节点（公式/图片）夹在文本中间，下一文本
-        // 节点首字强制测（原子后可能另起一行——见下方 nodeStart 逻辑）。
-        for (let i = 0; i < text.length; i++) {
-          const measure = i === 0 || walkPrevCand
-          if (measure) {
-            const ch = text[i]
-            const prevC = i > 0 ? text[i - 1] : ''
-            const cand = isWrapCand(ch) || (prevC !== '' && isWrapCand(prevC))
-            if (cand || i === 0) {
-              range.setStart(node, i)
-              range.setEnd(node, i + 1)
-              const rect = range.getBoundingClientRect()
-              // 空 rect（width=height=0 且 top=0）为无效测量，跳过，不污染基准
-              if (!(rect.height === 0 && rect.width === 0)) {
-                const top = rect.top - elTop
-                // 行首：比“已见最大行顶”明显下移（>1px）即认为是新的一行
-                if (res.length === 0 || top > lastTop + 1) {
-                  // 偏移量必须是文档位置（PM offset），不能用纯文本字符数：
-                  // 段落里夹行内公式等原子节点时，旧算法按 KaTeX 文本累计字符数，
-                  // 会算出越界位置，断点 widget 被 ProseMirror 提升到文档顶层，
-                  // 顶层 DOM 多出一个子元素 → 分页模型与 DOM 配对从此错位。
-                  let off: number | null = charOffset + i
-                  if (view) {
-                    try { off = view.posAtDOM(node, i) - (blockFrom + 1) } catch { off = null }
-                  }
-                  if (off !== null) {
-                    res.push({ offset: off, top, height: rect.height || 0 })
-                    lastTop = top
-                  }
-                } else if (top > lastTop) {
-                  lastTop = top
-                }
-              }
-            }
-          }
-          walkPrevCand = isWrapCand(text[i])
+        const tn = node as Text
+        if (!(tn.textContent || '').length) return
+        // 一个文本节点的 getClientRects() = 它按折行切出的每个片段，
+        // 每个片段恰好对应一个行盒 —— 这是排版真值，不用猜折行位置。
+        range.selectNodeContents(tn)
+        let rects: DOMRect[] = []
+        try { rects = Array.from(range.getClientRects()) } catch { rects = [] }
+        for (const r of rects) pushTextRect(tn, r)
+        return
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return
+      const e = node as HTMLElement
+      const cl = e.classList
+      // 分页 widget 自身不参与测量（零高、且位置由装饰决定）
+      if (cl && (cl.contains('pg-linebreak') || cl.contains('ProseMirror-widget'))) return
+      if (isAtomDom(node)) {
+        // 行内原子（行内公式 / 图片 / 脚注引用）：位于行首时必须被记录，
+        // 否则该行测不到、断点插到其后文本上（公式留在上一页）。
+        let pos: number | null = null
+        if (e.parentNode) {
+          const idx = Array.prototype.indexOf.call(e.parentNode.childNodes, e)
+          if (idx >= 0) { try { pos = view.posAtDOM(e.parentNode, idx) } catch { pos = null } }
         }
-        charOffset += text.length
+        pushAtomRect(e.getBoundingClientRect(), pos)
+        return
+      }
+      for (const c of Array.from(node.childNodes)) walk(c)
+    }
+    walk(el)
+
+    // 按“行”聚类：同一行可能有多个文本片段（行内公式/图片把一行切成几段），
+    // 它们的矩形垂直方向大幅重叠；相邻行盒则只有行高间距。
+    cands.sort((a, b) => (a.top - b.top) || (a.offset - b.offset))
+    const sameLine = (a: Cand, b: Cand): boolean => {
+      const ov = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
+      if (ov > 0) {
+        const minH = Math.min(a.bottom - a.top, b.bottom - b.top)
+        if (ov >= minH * 0.6) return true
+      }
+      return Math.abs(a.top - b.top) < pitch * 0.55
+    }
+    const lines: Cand[] = []
+    for (const c of cands) {
+      const last = lines[lines.length - 1]
+      if (last && sameLine(last, c)) {
+        // 行首取该行所有片段中最靠前的文档位置
+        if (c.offset < last.offset) last.offset = c.offset
+        if (c.bottom > last.bottom) last.bottom = c.bottom
+        if (c.top < last.top) last.top = c.top
       } else {
-        // 跳过行内原子/分页 widget 自身（公式 KaTeX 文本等不是正文字符，
-        // 不参与行首判定与字符偏移累计）
-        if (isAtomDom(node)) return
-        for (const c of Array.from(node.childNodes)) {
-          walk(c)
-          // 原子/元素子节点后强制续测：下一个文本节点首字必测（公式/图片
-          // 后文本可能另起一行）。文本节点自身经 walkPrevCand 链处理，不在此列。
-          if (c.nodeType === Node.ELEMENT_NODE) walkPrevCand = true
-        }
+        lines.push({ offset: c.offset, top: c.top, bottom: c.bottom })
       }
     }
-    // 跳过分页 widget 本身，避免其影响测量
-    walk(el)
-    // 行高用“下一行顶 - 当前行顶”推算，比单字符 rect.height 更贴近真实视觉行高
-    // （line-height 通常 > 字符高，用字符高会漏判导致整行溢出下直角）。
-    const blockH = el.offsetHeight
-    for (let i = 0; i < res.length; i++) {
-      const next = res[i + 1]
-      res[i].height = next ? next.top - res[i].top : Math.max(res[i].height || 0, blockH - res[i].top)
+    // 断点偏移必须严格递增，且必须留出后续内容（offset < innerSize）：
+    // 回退/越界都会把 widget 插到上一行或块末尾，造成重复断行或丢行。
+    const kept: Cand[] = []
+    for (const ln of lines) {
+      const min = kept.length ? kept[kept.length - 1].offset + 1 : 0
+      const off = Math.max(min, ln.offset)
+      if (off > innerSize - 1) continue
+      kept.push({ offset: off, top: ln.top, bottom: ln.bottom })
+    }
+    for (let i = 0; i < kept.length; i++) {
+      const next = kept[i + 1]
+      const h = (next ? next.top : blockH) - kept[i].top
+      res.push({ offset: kept[i].offset, top: kept[i].top, height: Math.max(1, h) })
     }
     // round41（用户报告：EMC 合同文档内容大量超出页面四角直角范围）：
     // 纯图片段 / 空文本段没有任何文本节点，walk 收集不到任何行 ——
@@ -226,11 +287,7 @@ export function createPaginationPlugin(
     if (res.length === 0 && blockH > 0) {
       res.push({ offset: 0, top: 0, height: blockH })
     }
-    if (nodeKey) {
-      if (lineTopsCache.size > 4096) lineTopsCache.clear()
-      lineTopsCache.set(nodeKey, { w: cacheW, rows: res })
-    }
-    return res
+    return cacheAndReturn(res)
   }
 
   const recompute = (view: EditorView) => {
@@ -351,9 +408,10 @@ export function createPaginationPlugin(
             cellNodes[k].push(cells)
           })
         }
-        // 子块几何缓存命中：跳过逐行 rect（cellNodes 已在上方收集，不受影响）
+        // 子块几何缓存命中：跳过逐行 rect（表格需同时匹配 border-collapse 状态）
+        const isSep = nd.type.name === 'table' && el.classList.contains('pg-brk-table')
         const cacheHit = subTopsCache.get(nd)
-        if (cacheHit && cacheHit.w === el.clientWidth) {
+        if (cacheHit && cacheHit.w === el.clientWidth && cacheHit.sep === isSep) {
           subTops[k] = cacheHit.tops
           continue
         }
@@ -365,7 +423,7 @@ export function createPaginationPlugin(
           subTops[k].push({ top: (r.top - elTop) / z, h: row.offsetHeight })
         }
         if (subTopsCache.size > 512) subTopsCache.clear()
-        subTopsCache.set(nd, { w: el.clientWidth, tops: subTops[k] })
+        subTopsCache.set(nd, { w: el.clientWidth, sep: isSep, tops: subTops[k] })
       }
 
       // 测量可拆块内部的“行首”位置（相对块顶的像素）。
@@ -411,7 +469,24 @@ export function createPaginationPlugin(
       // 渲染坐标上做判定，任何一轮重算都得到完全相同的结果 —— 无自反馈、不震荡。
       // （SUPervisor FIX 2026-10-07：根治块级断点 margin 自反馈导致的 2-cycle 震荡，
       //  即“同一文档分页结果来回跳/静置时 CPU 持续重算/护眼切换后分页行距漂移”。）
+      // round48 根因修复（“内容越过下直角 / 骑在页间空白带”的累积漂移）：
+      // 旧实现用 runningShift 逐块累加“注入的断页 margin”推算渲染坐标，
+      // 但 margin 折叠 / natGap 补偿 / 亚像素舍入让每一步都有 ~0.5~1px 误差，
+      // 长文档沿 100+ 个断点累积成几十~百 px 偏差 → 行/块“放得下”的判定失准，
+      // 多出的一行留在页尾（越下直角），或块顶浮进页间空白带。
+      // 现改为【页锚点】模型：每页记下“本页内容区顶在自然坐标中的位置”anchorNat，
+      // 所有容量判定一律用自然坐标 (natY - anchorNat + h <= per)，与累计漂移无关；
+      // 渲染位移由锚点直接推导 shift = pageTop(anchorPage) - anchorNat，不再累加 ——
+      // 模型与渲染恒定对齐（等价于 LibreOffice 的 frame 锚定）。
+      let anchorNat = 0
+      let anchorPage = 0
       let runningShift = 0
+      // 把“第 pg 页内容区顶”锚定到自然坐标 natY（断点落点），并重算渲染位移
+      const anchorAt = (natY: number, pg: number) => {
+        anchorNat = natY
+        anchorPage = pg
+        runningShift = pageTopOf(pg) - natY
+      }
       // 尾部“无文字内容”的连续块豁免断页（Supervisor FIX 2026-10-08）：
       // .doc 导入常在文末产生一串空段落，它们各占一行行高、逐个被断页推挤，
       // 每跨过一页就多出一张空白纸（用户主诉“文本后面大量空白页”）。
@@ -436,9 +511,10 @@ export function createPaginationPlugin(
         const forceBreak =
           name === 'page_break' || (nodes[k].attrs && (nodes[k].attrs as any).pageBreakBefore)
         const keepLinesK = !!(nodes[k].attrs && (nodes[k].attrs as any).keepLines)
-        const blockTop = cumTop[k] + runningShift
+        let blockTop = cumTop[k] + runningShift
+        const blockNat = cumTop[k]
         const blockH = children[k].offsetHeight
-        const blockPageNo = pageOf(blockTop)
+        let blockPageNo = pageOf(blockTop)
         // 该块“被推下后”的实际顶部坐标（含已计算的断点 margin，用于底部累计）
         let actualTop = blockTop
 
@@ -466,7 +542,8 @@ export function createPaginationPlugin(
           else if (rowSplittable(name) && subTops[k].length) firstH = Math.min(subTops[k][0].h, per)
           firstH = Math.min(firstH, per) // 防测量异常导致的死循环
           let seamPage = pageOf(firstTop)
-          while (firstTop + firstH > pageBottomOf(seamPage) - 0.5) seamPage += 1
+          // 自然坐标判定（与累计漂移无关）：本块首个片段还在本页内容区内吗
+          if (cumTop[k] - anchorNat + firstH > per - 0.5) seamPage = Math.max(seamPage, anchorPage + 1)
           if (seamPage > blockPage[k - 1]) {
             const pos = froms[k - 1]
             const prevTop = actualTops[k - 1]
@@ -478,10 +555,17 @@ export function createPaginationPlugin(
               breakMargin.set(pos, mt + natGap)
               blockBreaks.add(pos)
               breakDetails.set(pos, { mt: mt + natGap, landY: prevTop + mt, pg: seamPage })
-              runningShift += mt
+              anchorAt(cumTop[k - 1], seamPage)
               actualTops[k - 1] = prevTop + mt
               blockPage[k - 1] = seamPage
               contentMaxY = Math.max(contentMaxY, prevTop + mt + children[k - 1].offsetHeight)
+              // 关键（与下段同页推开上一块后）：本块的页顶位移变了，blockTop/
+              // blockPageNo 是循环开头用旧 runningShift 算的，必须重算 ——
+              // 否则本块的页码/实际顶滞后一个 mt（实测段落少算 284px，
+              // 模型页码停在上一页、contentMaxY 随之少算 → 页数偏少、尾部越界）。
+              blockTop = cumTop[k] + runningShift
+              blockPageNo = pageOf(blockTop)
+              actualTop = blockTop
             }
           }
         }
@@ -522,11 +606,13 @@ export function createPaginationPlugin(
           // rowShift[si] = 第 si 个子块需要携带的累计位移
           const rowShift: number[] = new Array(subs.length).fill(0)
           for (let si = 0; si < subs.length; si++) {
+            const subNat = cumTop[k] + subs[si].top
             const st = blockTop + subs[si].top + subShift  // 该子块渲染顶（含更早断点位移）
             const sh = Math.min(subs[si].h, per)           // 单行/单条目高钳制，防测量异常连锁
             const sb = st + sh
+            // 自然坐标判定（与累计漂移无关）
             let pg = pageOf(st)
-            while (sb > pageBottomOf(pg) - 0.5) pg += 1
+            if (subNat - anchorNat + sh > per - 8.0) pg = Math.max(pg, anchorPage + 1)
             lastSubPage = pg
             if (pg > pageOf(st)) {
               // 真正跨页：该子块推到 pg 页内容区顶
@@ -536,6 +622,7 @@ export function createPaginationPlugin(
                 breakDetails.set(info.pos, { mt, landY: st + mt, pg })
               }
               subShift += mt
+              anchorAt(subNat, pg)
               if (firstSubShift === 0) firstSubShift = mt
               renderedSubBottom = pageTopOf(pg) + sh
             } else {
@@ -578,7 +665,7 @@ export function createPaginationPlugin(
             // 无子块（异常结构）：退化为整块处理，保证内容底计入
             renderedSubBottom = blockTop + blockH
           }
-          runningShift += subShift
+          // 子块断点的推下量已由 anchorAt 写入页锚点，后续块位移由锚点推导
           actualTop = blockTop + firstSubShift
           blockPage[k] = lastSubPage
           contentMaxY = Math.max(contentMaxY, renderedSubBottom)
@@ -639,12 +726,13 @@ export function createPaginationPlugin(
           // 98px），临界块被漏断后骑在页间空白带（用户报告"文字落在两页
           // 之间的空白处"）。差 6px 内视为"放不下"，提前断到下页 —— 视觉
           // 无感（页底 6px 本就是排版余白），漏断风险大幅下降。
-          if (forceBreak || blockBottom > pageBottomOf(blockPageNo) + 5.5) {
+          // 容量判定改用自然坐标（与累计漂移无关）：块底相对本页锚点的偏移是否超过内容区高度。
+          if (forceBreak || blockNat - anchorNat + blockH > per - 8.0) {
             // 目标页：默认推到"块顶所在页的下一页"顶部。
             // 若块高不超过一页内容区高度（能整块放下），直接推到块底自然落在的页
             // （pageOf(blockBottom)），使整块恰好放入该页内容区内、不越下直角；
             // 块高超过一页内容区（表格/长图等）时保持推一页，允许其自然溢出。
-            let targetPage = blockPageNo + 1
+            let targetPage = Math.max(anchorPage, blockPageNo) + 1
             if (!forceBreak && blockH <= per) {
               targetPage = Math.max(targetPage, pageOf(blockBottom))
             }
@@ -662,7 +750,8 @@ export function createPaginationPlugin(
             }
             breakDetails.set(froms[k], { mt, landY: blockTop + mt, pg: targetPage })
             actualTop = blockTop + mt
-            runningShift += mt
+            // 页锚点：本块自然顶落在 targetPage 内容区顶，后续块的位移由锚点推导
+            anchorAt(blockNat, targetPage)
             blockPage[k] = targetPage
           } else {
             blockPage[k] = blockPageNo
@@ -672,7 +761,7 @@ export function createPaginationPlugin(
           // 块整体完整落在一页内 → 无需测行（首行已放得下、块底也没越下直角时，
           // 逐行判定必然无断点）。整篇只有真正跨页的少数段落才付测量成本。
           // 判定与行级断同一套安全余量（+5.5），±亚像素误差由 verifyPass/heal 兜底。
-          if (blockTop + blockH <= pageBottomOf(blockPageNo) + 5.5) {
+          if (blockNat - anchorNat + blockH <= per - 8.0) {
             blockPage[k] = blockPageNo
             contentMaxY = Math.max(contentMaxY, blockTop + blockH)
           } else {
@@ -697,13 +786,12 @@ export function createPaginationPlugin(
           const lines = getLineTops(k)
           for (let li = 0; li < lines.length; li++) {
             const ln = lines[li]
+            const lineNat = cumTop[k] + ln.top          // 行自然顶（不含任何断点位移）
             const lineTop = blockTop + ln.top + cumShift // 行“渲染顶”（含更早断点推下）
             const lineBottom = lineTop + ln.height       // 行渲染底
-            // 本行落在哪一页：从上一行所在页继续，渲染行底超出当前页底则向后找
+            // 本行落在哪一页：自然坐标判定（行底相对本页锚点的偏移是否超过内容区）
             let pg = prevLinePage
-            while (lineBottom > pageBottomOf(pg) + 5.5) {
-              pg += 1
-            }
+            if (lineNat - anchorNat + ln.height > per - 8.0) pg = Math.max(pg, anchorPage + 1)
             if (pg > prevLinePage) {
               // 真正跨页：在该行首插入断点，推到 pg 页内容区顶。
               // margin 只需补“页顶 - 当前渲染顶”的增量差；
@@ -736,7 +824,11 @@ export function createPaginationPlugin(
                 }
                 breakDetails.set(pos, { mt, landY: lineTop + mt, pg })
               }
-              if (firstBreakShift === 0) firstBreakShift = mt
+              // 页锚点：断点行自然顶 → pg 页内容区顶（块级/行级断点均为该行推下 mt）
+              anchorAt(lineNat, pg)
+              // 首行断（li===0）是块级位移，整块下移 mt；行内断（li>0）只推该行及以下，
+              // 块顶不动 —— 诊断用的实际顶必须区分，否则会被多计一个 mt。
+              if (li === 0 && firstBreakShift === 0) firstBreakShift = mt
               cumShift += mt
               renderedBottom = pageTopOf(pg) + ln.height
             } else {
@@ -744,8 +836,7 @@ export function createPaginationPlugin(
             }
             prevLinePage = pg
           }
-          // 本块内部注入的全部行级推下量并入全局累计，后续块从正确位置起算
-          runningShift += cumShift
+          // 本块内部注入的推下量已并入页锚点，后续块位移由锚点推导，无需再累加
           actualTop = blockTop + firstBreakShift
           blockPage[k] = prevLinePage
           contentMaxY = Math.max(contentMaxY, renderedBottom)
@@ -1172,15 +1263,17 @@ export function createPaginationPlugin(
       }
       const domTop = (view.dom as HTMLElement).getBoundingClientRect().top
       const fixes: { pos: number; mt: number; block?: boolean; add?: boolean }[] = []
+      const rowFixes = new Map<number, number>()
+      const tablePadFixes = new Map<number, number>()
       // 只纠偏“页首块”的漂移：真正落在页顶的断点偏差通常只有几~几十 px。
-      // 带 pg-brk 但位于页内的块（如行内推下/段内断）偏差可达几百 px，不能动。
-      const SNAP_MAX = 60
+      const SNAP_MAX = 120
       // 顶级块 → 文档位置映射（用 nodeDOM 配对，避免 DOM 下标错位）
       const kidNodes: HTMLElement[] = []
       const kidPos: number[] = []
+      const kidDocNodes: any[] = []
       view.state.doc.forEach((node, from) => {
         const el = view.nodeDOM(from) as HTMLElement | null
-        if (el && el.nodeType === 1) { kidNodes.push(el); kidPos.push(from) }
+        if (el && el.nodeType === 1) { kidNodes.push(el); kidPos.push(from); kidDocNodes.push(node) }
       })
       const kidIndex = new Map<HTMLElement, number>()
       kidNodes.forEach((el, i) => kidIndex.set(el, i))
@@ -1192,12 +1285,9 @@ export function createPaginationPlugin(
         const el = kidNodes[i]
         const bt = (el.getBoundingClientRect().top - domTop) / z2
         if (el.classList.contains('pg-brk')) {
-          // 块级断点：渲染顶应落在页顶。正向模型对分页符/标题/列表条目的边距折叠
-          // 估算有 4~20px 级小误差，沿长文档累积（实测上百 px）→ 内容逐页上浮
-          // 探入上一页下边距（越出四角直角）。这里按 DOM 实况闭环纠偏。
           const want = Math.round((bt + cumShift) / step2) * step2
           const diff = want - (bt + cumShift)
-          if (Math.abs(diff) > 1.5 && Math.abs(diff) < SNAP_MAX) {
+          if (Math.abs(diff) > 1.0 && Math.abs(diff) < SNAP_MAX) {
             const curMt = parseFloat(el.style.marginTop) || 0
             fixes.push({ pos: kidPos[i], mt: Math.max(0, curMt + diff), block: true })
             cumShift += diff
@@ -1209,6 +1299,59 @@ export function createPaginationPlugin(
           if (diff > 0.5 && diff < step2) {
             fixes.push({ pos: kidPos[i], mt: diff, block: true, add: true })
             cumShift += diff
+          }
+        }
+        // 跨页表格行闭环纠偏：border-collapse 切换或亚像素累积导致页首行偏离页顶时，
+        // 同步修正该页及后续行 translateY 与表格 margin-bottom。
+        if (el.classList.contains('pg-brk-table')) {
+          const trs = Array.from(el.querySelectorAll('tbody > tr')) as HTMLElement[]
+          const trPositions: number[] = []
+          kidDocNodes[i].forEach((rowNode: any, rowOff: number) => {
+            trPositions.push(kidPos[i] + 1 + rowOff)
+          })
+          let rowDelta = 0
+          let prevTy = 0
+          for (let ri = 0; ri < trs.length && ri < trPositions.length; ri++) {
+            const tr = trs[ri]
+            const m = /translateY\(([-\d.]+)px\)/.exec(tr.style.transform || '')
+            const curTy = m ? parseFloat(m[1]) : 0
+            if (curTy > prevTy + 0.5) {
+              const rt = (tr.getBoundingClientRect().top - domTop) / z2 + cumShift + rowDelta
+              const want = Math.round(rt / step2) * step2
+              const diff = want - rt
+              if (Math.abs(diff) > 1.0 && Math.abs(diff) < SNAP_MAX) {
+                rowDelta += diff
+              }
+            }
+            prevTy = curTy
+            if (rowDelta !== 0 && curTy > 0) {
+              rowFixes.set(trPositions[ri], Math.max(0, curTy + rowDelta))
+            }
+          }
+          if (rowDelta !== 0) {
+            const curPad = parseFloat(el.style.marginBottom) || 0
+            tablePadFixes.set(kidPos[i], Math.max(0, curPad + rowDelta))
+            cumShift += rowDelta
+          }
+        }
+        // 跨页列表条目闭环纠偏
+        if (el.tagName === 'UL' || el.tagName === 'OL') {
+          const lis = Array.from(el.querySelectorAll(':scope > li')) as HTMLElement[]
+          const liPositions: number[] = []
+          kidDocNodes[i].forEach((_liNode: any, liOff: number) => {
+            liPositions.push(kidPos[i] + 1 + liOff)
+          })
+          for (let lii = 0; lii < lis.length && lii < liPositions.length; lii++) {
+            const li = lis[lii]
+            if (!li.classList.contains('pg-brk')) continue
+            const lt = (li.getBoundingClientRect().top - domTop) / z2 + cumShift
+            const want = Math.round(lt / step2) * step2
+            const diff = want - lt
+            if (Math.abs(diff) > 1.0 && Math.abs(diff) < SNAP_MAX) {
+              const curMt = parseFloat(li.style.marginTop) || 0
+              fixes.push({ pos: liPositions[lii], mt: Math.max(0, curMt + diff), block: true })
+              cumShift += diff
+            }
           }
         }
         cumShiftAt[i] = cumShift
@@ -1223,7 +1366,7 @@ export function createPaginationPlugin(
         const cs = idx !== undefined ? cumShiftAt[idx] : 0
         const wantTop = Math.round((wt + cs) / step2) * step2
         const diff = wantTop - (wt + cs)
-        if (Math.abs(diff) > 1.5 && Math.abs(diff) < SNAP_MAX) {
+        if (Math.abs(diff) > 1.0 && Math.abs(diff) < SNAP_MAX) {
           const curMt = parseFloat(w.style.marginTop) || 0
           const pos = (w as any).__pgPos
           if (typeof pos === 'number') fixes.push({ pos, mt: Math.max(0, curMt + diff) })
@@ -1232,13 +1375,14 @@ export function createPaginationPlugin(
       // 校验轮上限 2：原 4 轮意味着最坏 5 次全量 DOM 扫描 + 4 次 dispatch
       // 叠加在打开首屏上（longtask 实测）。正向计算误差靠第 1 轮修正即可收敛，
       // 第 2 轮只兜临界翻转；超过则停（剩余块靠 heal 下一节拍事实更正）。
-      if (fixes.length && round < 2) {
+      if ((fixes.length || rowFixes.size || tablePadFixes.size) && round < 2) {
         const cur2 = paginationKey.getState(view.state) as DecorationSet | null
         if (cur2) {
           const curDecos = cur2.find()
           const next = curDecos.map((d: any) => {
             const t = d.type || d
             const spec = (t && t.spec) || d.spec || {}
+            const attrs: any = (t && t.attrs) || {}
             if (spec.widget) {
               // widget 装饰：找到匹配 pos 的修正值，替换 spec.mt 与 style
               const fix = fixes.find(f => f.pos === d.from && !f.block)
@@ -1249,14 +1393,19 @@ export function createPaginationPlugin(
                 ;(s as any).__pgPos = d.from
                 return Decoration.widget(d.from, () => s, { side: -1, marks: [], mt: fix.mt } as any)
               }
+            } else if (attrs.class === 'pg-brk-row' && rowFixes.has(d.from)) {
+              return Decoration.node(d.from, d.to, {
+                style: 'transform: translateY(' + rowFixes.get(d.from)! + 'px)',
+                class: 'pg-brk-row',
+              })
+            } else if (attrs.class === 'pg-brk-table' && tablePadFixes.has(d.from)) {
+              return Decoration.node(d.from, d.to, {
+                style: 'margin-bottom: ' + tablePadFixes.get(d.from)! + 'px',
+                class: 'pg-brk-table',
+              })
             } else if (fixes.some(f => f.block && f.pos === d.from && !f.add)) {
               // 块级 node 装饰：直接替换为修正后的 margin。
-              // 注意 fix.mt = 目标页顶 - 当前渲染位置 —— 已包含旧 margin
-              // 的效果，再叠加 oldMt 会双重推下（r31 回程 zoom 缩小实测
-              // bad=10 的根因）。替换而非累加。
-              // 保留该块原有的内联样式（对齐/break-after 等），只改 margin-top。
               const fix = fixes.find(f => f.block && f.pos === d.from && !f.add)!
-              const attrs: any = (t && t.attrs) || {}
               const oldStyle = String(attrs.style || '')
               let style = oldStyle.replace(/(^|;)\s*margin-top\s*:\s*[^;]*/i, '$1 margin-top: ' + fix.mt + 'px')
               if (!/margin-top/i.test(style)) style = (style ? style.replace(/;?\s*$/, ';') : '') + ' margin-top: ' + fix.mt + 'px'
@@ -1352,7 +1501,7 @@ export function createPaginationPlugin(
             if (r > per2 + 0.5 && r < step2 - 0.5) { needFix = true; break }
           }
           if (needFix) {
-            schedule(editorView); verifyPass(editorView, 0)
+            verifyPass(editorView, 0)
             healDelay = Math.min(6400, healDelay * 2)
           } else {
             healDelay = 800

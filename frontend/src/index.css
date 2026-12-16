@@ -406,7 +406,7 @@ body {
 .show-edit-marks .ProseMirror div[data-page-break] {
   background: transparent !important;
   border: none !important;
-  padding: 0 !important;
+  padding: 1px 0 0 0 !important;
 }
 .show-edit-marks .ProseMirror hr {
   border-top: 2px dashed #6366f1 !important;
@@ -1245,6 +1245,17 @@ table td, table th {
   margin-top: 0 !important;
 }
 .pg-measuring .pg-linebreak {
+  /* 测量阶段行级断点必须【完全移除】，不能只归零 margin：
+     .pg-linebreak 是 display:block 的块级盒，插在段内会把所在行
+     强制切开（即使 height=0、margin=0）——测量到的行表因此不是
+     自然排版，而是“上一轮断点切开后的排版”：
+       - 断点若落在行中间，会多出一个行盒，段高虚增一行；
+       - 后续行 top 整体下移，模型算出的推下量偏小（实测页顶内容
+         上溢 21~26px，约一行行高）；
+       - 新一轮又在同一位置切、行表继续漂移 → 模型与渲染长期错位。
+     display:none 后测量永远看到“无断点”的自然排版，与 runningShift
+     正向模型的不变量一致（测量无自反馈）。 */
+  display: none !important;
   margin-top: 0 !important;
 }
 /* 表格行级断点：transform 位移 + 表格 margin-bottom 补高，测量时同样归零，
@@ -1558,7 +1569,8 @@ div > div[style*="flex: 1 1 50%"] .ProseMirror {
    pointer-events:none 不挡编辑，z-index 0 置于正文底层。 === */
 .page-break {
   page-break-after: always;
-  margin: 16px 0;
+  margin: 16px 0 -1px 0;
+  padding-top: 1px;
   position: relative;
   text-align: center;
 }
