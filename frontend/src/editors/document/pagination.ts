@@ -15,6 +15,8 @@ export interface PageMetrics {
   pageHeightPx: number
   /** 缩放比例（1 = 100%），用于把 getBoundingClientRect 的视觉像素归一化为布局像素 */
   zoom: number
+  /** 正文内容区宽度（px，= 纸张宽 - 左右边距），用于测量脚注区高度 */
+  pageContentWidth?: number
   /** 收起页间空白（对齐 MS Word 双击页间空白）：
    * true = 页步长压到正文区高度 per，内容区逐页紧贴拼接，
    * 纸页只画内容条（页0保留顶部边距区），页间以 1px 分隔线分界；
@@ -55,6 +57,17 @@ export function createPaginationPlugin(
   let lastSkipSig = ''
   let lastDocSig = ''
   let lastContentMaxY = 0
+  // round70 脚注预留状态（根治“脚注覆盖正文”）：
+  // 每页正文可用高度 = per - 该页脚注区高度。脚注属于哪一页依赖分页结果，
+  // 分页容量又依赖脚注高度 —— 两阶段收敛：本轮用上一轮的预留表排版，
+  // 排完按脚注引用的实际页码重新测量，预留表变化则下一帧再排一次（有界 4 轮）。
+  // 预留表 = page -> 脚注区高度（px，含分隔线/内边距/行高）。
+  let fnReserve = new Map<number, number>()
+  let fnReserveSig = ''
+  let fnRounds = 0
+  let fnDocSize = -1
+  let fnRecentSigs: string[] = []
+  const fnMeasureCache = new Map<string, number>()
   // round45 震荡抑制状态：分页结果在两个布局间永久翻转（A→B→A→…）时，
   // dispatch ↔ 重算闭环永不收敛（用户报告：打开大文档卡死/打不开 + 图片跳动）。
   // 检测到签名回环即冻结输出，保持上一轮稳定布局；文档或页面度量真正变化时解除。
@@ -296,6 +309,12 @@ export function createPaginationPlugin(
       const m = getMetrics()
       const per = m.pageContentPerPage
       if (!per || per <= 0) return
+      // 脚注预留：文档变化时重置收敛轮次（保留上一轮预留表作为种子）
+      const fnDocNow = view.state.doc.content.size
+      if (fnDocNow !== fnDocSize) { fnDocSize = fnDocNow; fnRounds = 0 }
+      // 该页正文可用高度 = 内容区高度 - 该页脚注区高度。
+      // 下限 120px：测量异常/超长脚注不允许把整页正文吃空（超长脚注由页内溢出处理）。
+      const availOf = (pg: number) => Math.max(120, per - (fnReserve.get(pg) || 0))
       const dom = view.dom as HTMLElement
       const topCount = view.state.doc.childCount
       // 收集顶级块的位置、节点与其 DOM 元素。
@@ -543,7 +562,7 @@ export function createPaginationPlugin(
           firstH = Math.min(firstH, per) // 防测量异常导致的死循环
           let seamPage = pageOf(firstTop)
           // 自然坐标判定（与累计漂移无关）：本块首个片段还在本页内容区内吗
-          if (cumTop[k] - anchorNat + firstH > per - 0.5) seamPage = Math.max(seamPage, anchorPage + 1)
+          if (cumTop[k] - anchorNat + firstH > availOf(anchorPage) - 0.5) seamPage = Math.max(seamPage, anchorPage + 1)
           if (seamPage > blockPage[k - 1]) {
             const pos = froms[k - 1]
             const prevTop = actualTops[k - 1]
@@ -612,7 +631,7 @@ export function createPaginationPlugin(
             const sb = st + sh
             // 自然坐标判定（与累计漂移无关）
             let pg = pageOf(st)
-            if (subNat - anchorNat + sh > per - 8.0) pg = Math.max(pg, anchorPage + 1)
+            if (subNat - anchorNat + sh > availOf(anchorPage) - 8.0) pg = Math.max(pg, anchorPage + 1)
             lastSubPage = pg
             if (pg > pageOf(st)) {
               // 真正跨页：该子块推到 pg 页内容区顶
@@ -727,7 +746,7 @@ export function createPaginationPlugin(
           // 之间的空白处"）。差 6px 内视为"放不下"，提前断到下页 —— 视觉
           // 无感（页底 6px 本就是排版余白），漏断风险大幅下降。
           // 容量判定改用自然坐标（与累计漂移无关）：块底相对本页锚点的偏移是否超过内容区高度。
-          if (forceBreak || blockNat - anchorNat + blockH > per - 8.0) {
+          if (forceBreak || blockNat - anchorNat + blockH > availOf(anchorPage) - 8.0) {
             // 目标页：默认推到"块顶所在页的下一页"顶部。
             // 若块高不超过一页内容区高度（能整块放下），直接推到块底自然落在的页
             // （pageOf(blockBottom)），使整块恰好放入该页内容区内、不越下直角；
@@ -735,6 +754,10 @@ export function createPaginationPlugin(
             let targetPage = Math.max(anchorPage, blockPageNo) + 1
             if (!forceBreak && blockH <= per) {
               targetPage = Math.max(targetPage, pageOf(blockBottom))
+              // 该页可能有更大的脚注预留：继续后移，直到整块能落进可用高度
+              // （有界循环；块高超过一页时不可能放下，保持自然溢出）。
+              let guard = 0
+              while (blockH > availOf(targetPage) + 0.5 && guard++ < 32) targetPage++
             }
             const mt = Math.max(0, pageTopOf(targetPage) - blockTop)
             if (mt > 0) {
@@ -761,7 +784,7 @@ export function createPaginationPlugin(
           // 块整体完整落在一页内 → 无需测行（首行已放得下、块底也没越下直角时，
           // 逐行判定必然无断点）。整篇只有真正跨页的少数段落才付测量成本。
           // 判定与行级断同一套安全余量（+5.5），±亚像素误差由 verifyPass/heal 兜底。
-          if (blockNat - anchorNat + blockH <= per - 8.0) {
+          if (blockNat - anchorNat + blockH <= availOf(anchorPage) - 8.0) {
             blockPage[k] = blockPageNo
             contentMaxY = Math.max(contentMaxY, blockTop + blockH)
           } else {
@@ -791,7 +814,7 @@ export function createPaginationPlugin(
             const lineBottom = lineTop + ln.height       // 行渲染底
             // 本行落在哪一页：自然坐标判定（行底相对本页锚点的偏移是否超过内容区）
             let pg = prevLinePage
-            if (lineNat - anchorNat + ln.height > per - 8.0) pg = Math.max(pg, anchorPage + 1)
+            if (lineNat - anchorNat + ln.height > availOf(anchorPage) - 8.0) pg = Math.max(pg, anchorPage + 1)
             if (pg > prevLinePage) {
               // 真正跨页：在该行首插入断点，推到 pg 页内容区顶。
               // margin 只需补“页顶 - 当前渲染顶”的增量差；
@@ -866,6 +889,94 @@ export function createPaginationPlugin(
       } else {
         lastContentMaxY = contentMaxY
         lastDocSig = docSig
+      }
+
+      // round70（根治“脚注覆盖正文”）：按脚注引用的实际页码汇总各页脚注区高度。
+      // 分页容量已用 fnReserve 扣除脚注区；若本轮得到的页码/高度与预留表不一致，
+      // 更新预留表并再排一轮（有界 4 轮；签名回环即接受当前值并停止）。
+      // 脚注页面归属与 React 层 footnotesByPage 完全一致：取引用所在顶级块的页码。
+      {
+        const refPage = new Map<number, number>()
+        view.state.doc.descendants((node: any, pos: number) => {
+          if (node.type.name === 'footnote') {
+            const num = Number(node.attrs.num) || 0
+            if (num > 0 && !refPage.has(num)) refPage.set(num, blockPage[blockIndexOf(pos)] ?? 0)
+          }
+          return true
+        })
+        const byPage = new Map<number, { num: number; text: string }[]>()
+        view.state.doc.descendants((node: any) => {
+          if (node.type.name === 'footnote_section') {
+            node.forEach((child: any) => {
+              if (child.type.name !== 'footnote_item') return
+              const num = Number(child.attrs.num) || 1
+              const pg = refPage.get(num)
+              if (pg === undefined) return
+              const arr = byPage.get(pg) || []
+              arr.push({ num, text: child.textContent || '' })
+              byPage.set(pg, arr)
+            })
+          }
+          return true
+        })
+        // 离屏测量脚注区高度：与 .doc-fn-overlay 的样式保持一致（0.82em / 1.5 行高 /
+        // 1px 分隔线 / 4px 上下内边距 / 每条 2px 外边距），右侧预留 64px 给复制/删除按钮。
+        const measureFnArea = (items: { num: number; text: string }[]): number => {
+          const contentW = m.pageContentWidth && m.pageContentWidth > 0 ? m.pageContentWidth : 600
+          const host = view.dom as HTMLElement
+          const cs = getComputedStyle(host)
+          const baseFont = parseFloat(cs.fontSize) || 16
+          const key = contentW + '|' + baseFont + '#' + items.map((i) => i.num + ':' + i.text).join('\n')
+          const hit = fnMeasureCache.get(key)
+          if (hit !== undefined) return hit
+          const box = document.createElement('div')
+          box.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;box-sizing:content-box'
+          box.style.width = contentW + 'px'
+          box.style.fontSize = baseFont * 0.82 + 'px'
+          box.style.lineHeight = '1.5'
+          box.style.fontFamily = cs.fontFamily
+          box.style.borderTop = '1px solid transparent'
+          box.style.padding = '4px 0'
+          for (const it of items) {
+            const row = document.createElement('div')
+            row.style.cssText = 'display:flex;align-items:flex-start;gap:4px;margin:2px 0'
+            const span = document.createElement('span')
+            span.style.cssText = 'display:block;flex:1;word-break:break-word;min-width:0;padding-right:64px'
+            span.textContent = it.num + '. ' + it.text
+            row.appendChild(span)
+            box.appendChild(row)
+          }
+          document.body.appendChild(box)
+          const h = Math.ceil(box.getBoundingClientRect().height) + 4
+          box.remove()
+          if (fnMeasureCache.size > 512) fnMeasureCache.clear()
+          fnMeasureCache.set(key, h)
+          return h
+        }
+        const nextReserve = new Map<number, number>()
+        for (const [pg, items] of byPage) nextReserve.set(pg, measureFnArea(items))
+        const mapSig = (mp: Map<number, number>) => [...mp.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([p, h]) => p + ':' + Math.round(h))
+          .join(',')
+        const nextSig = mapSig(nextReserve)
+        if (nextSig !== fnReserveSig) {
+          fnReserve = nextReserve
+          fnReserveSig = nextSig
+          if (fnRecentSigs.includes(nextSig) || fnRounds >= 4) {
+            // 回环/轮次上限：接受当前预留表并停止，防止分页无限重排
+            fnRecentSigs = []
+            fnRounds = 0
+          } else {
+            fnRecentSigs.push(nextSig)
+            if (fnRecentSigs.length > 6) fnRecentSigs.shift()
+            fnRounds++
+            schedule(view)
+          }
+        } else {
+          fnRounds = 0
+          fnRecentSigs = []
+        }
       }
 
       // 总页数：由“真实内容最大坐标”映射，而非仅看块页码 ——

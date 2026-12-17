@@ -2319,8 +2319,9 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // 批注面板内容高度（至少盖住最后一张卡：绝对定位卡片超出面板盒则滚动不可达）
   const pageContentPerPage = Math.max(50, pageHeightPx - docMargins.top - docMargins.bottom)
   const pageGap = Math.max(16, Math.round(pageHeightPx * 0.03))
-  const metricsRef = useRef({ pageContentPerPage, gap: pageGap, marginTop: docMargins.top, marginBottom: docMargins.bottom, pageHeightPx, zoom: zoom / 100, collapse: whiteSpaceHidden })
-  metricsRef.current = { pageContentPerPage, gap: pageGap, marginTop: docMargins.top, marginBottom: docMargins.bottom, pageHeightPx, zoom: zoom / 100, collapse: whiteSpaceHidden }
+  const pageContentWidth = Math.max(120, pageWidthPx - docMargins.left - docMargins.right)
+  const metricsRef = useRef({ pageContentPerPage, gap: pageGap, marginTop: docMargins.top, marginBottom: docMargins.bottom, pageHeightPx, zoom: zoom / 100, collapse: whiteSpaceHidden, pageContentWidth })
+  metricsRef.current = { pageContentPerPage, gap: pageGap, marginTop: docMargins.top, marginBottom: docMargins.bottom, pageHeightPx, zoom: zoom / 100, collapse: whiteSpaceHidden, pageContentWidth }
   // 可见纸页：contentMaxY（>0 时）之后的纸页没有任何内容 —— 不渲染，
   // 避免文档尾部空段落/瞬态虚增撑出的整页空白（“文本后面大量空白页”）。
   // 过滤只裁尾部（前缀保留），脚注按页索引 footnotesByPage[i] 不受影响。
@@ -5866,7 +5867,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
                 position: 'absolute',
                 left: docMargins.left,
                 right: docMargins.right,
-                bottom: whiteSpaceHidden ? 4 : Math.round(docMargins.bottom * 0.55) + 18,
+                bottom: whiteSpaceHidden ? 4 : docMargins.bottom,
                 borderTop: '1px solid var(--color-border)',
                 padding: '4px 0',
                 fontSize: '0.82em',
