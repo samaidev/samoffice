@@ -5219,6 +5219,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                   //    否则跨行/列合并格的选区外框会出现缺口（如合并格底部无边框线）。
                   const singleSel = selection.mode === 'cell' && selection.r1 === selection.r2 && selection.c1 === selection.c2 && extraAreas.length === 0
                   const mr = mergeRange
+                  const mergedH = mr ? Array.from({ length: mr.rowSpan }, (_, i) => rowH(r + i)).reduce((a, b) => a + b, 0) : rowH(r)
                   const effR1 = r
                   const effR2 = r + (mr?.rowSpan || 1) - 1
                   const effC1 = c
@@ -5293,6 +5294,8 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                       borderWidth: bw,
                       width: `${cw}px`,
                       minWidth: `${cw}px`,
+                      height: mr ? `${mergedH}px` : undefined,
+                      minHeight: mr ? mergedH : undefined,
                       verticalAlign: cell.valign ? valignMap[cell.valign] : undefined,
                       left: isFrozenColCell ? colLeft(c) : undefined,
                       top: isFrozenRowCell ? (32 + rowTop(r)) : undefined,
@@ -5403,12 +5406,12 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                         // === 编辑态：仅正在编辑的单元格渲染输入控件（Excel 模型）===
                         if (isEditing && editCell) {
                           if (cell.wrap) {
-                            return <><textarea ref={editInputRef as any} value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, true)} rows={1} className="w-full px-2 outline-none bg-transparent resize-none select-text" style={{ ...common as any, height: rowH(r), minHeight: rowH(r), lineHeight: `${rowH(r)}px`, whiteSpace: 'pre-wrap', overflow: 'hidden' }} />{dropPopup}</>
+                            return <><textarea ref={editInputRef as any} value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, true)} rows={1} className="w-full px-2 outline-none bg-transparent resize-none select-text" style={{ ...common as any, height: mergedH, minHeight: mergedH, lineHeight: `${rowH(r)}px`, whiteSpace: 'pre-wrap', overflow: 'hidden' }} />{dropPopup}</>
                           }
                           if (cell.valid) {
                             return (
-                              <div className="relative w-full" style={{ height: rowH(r) }}>
-                                <input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full h-full pl-2 pr-5 outline-none bg-transparent select-text" style={{ ...(common as any), lineHeight: `${rowH(r)}px` }} />
+                              <div className="relative w-full" style={{ height: mergedH }}>
+                                <input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full h-full pl-2 pr-5 outline-none bg-transparent select-text" style={{ ...(common as any), lineHeight: `${mergedH}px` }} />
                                 <button type="button" data-testid="valid-edit-arrow" title={tf('sheet.validOpen', '显示选项')}
                                   onMouseDown={e => { e.preventDefault(); e.stopPropagation(); setValidDrop(prev => prev && prev.r === r && prev.c === c ? null : { r, c }) }}
                                   className="absolute right-0 top-0 h-full w-4 flex items-center justify-center text-[9px] cursor-pointer"
@@ -5417,7 +5420,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                               </div>
                             )
                           }
-                          return <><input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full px-2 outline-none bg-transparent select-text" style={{ ...common as any, height: rowH(r), minHeight: rowH(r), lineHeight: `${rowH(r)}px` }} />{dropPopup}</>
+                          return <><input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full px-2 outline-none bg-transparent select-text" style={{ ...common as any, height: mergedH, minHeight: mergedH, lineHeight: `${mergedH}px` }} />{dropPopup}</>
                         }
                         // === 显示态：纯 span 展示（不抢占键盘焦点，方向键/回车/输入由网格统一处理）===
                         const display = fmtDisplay(cell)
@@ -5425,7 +5428,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                           <>
                             {/* 选区浅蓝透层叠加在原填充色之上（不遮盖单元格底色/边框）；活动格不加透层 */}
                             {sel && !isActive && <div aria-hidden className="absolute inset-0 pointer-events-none" style={{ background: 'rgba(59,130,246,0.12)' }} />}
-                            <span className="block w-full px-2 outline-none bg-transparent" style={{ ...common as any, lineHeight: `${rowH(r)}px`, minHeight: rowH(r), whiteSpace: cell.wrap ? 'pre-wrap' : 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{display}</span>
+                            <span className="block w-full px-2 outline-none bg-transparent" style={{ ...common as any, lineHeight: `${rowH(r)}px`, minHeight: mergedH, whiteSpace: cell.wrap ? 'pre-wrap' : 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{display}</span>
                             {isActive && cell.valid && (
                               <button type="button" data-testid="valid-arrow" title={tf('sheet.validOpen', '显示选项')}
                                 onMouseDown={e => { e.preventDefault(); e.stopPropagation(); setValidDrop(prev => prev && prev.r === r && prev.c === c ? null : { r, c }) }}
