@@ -18,6 +18,7 @@ import { Dropdown } from './components/Dropdown'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import NetworkShareDialog from './components/NetworkShareDialog'
 import { AskTextHost } from './lib/askText'
+import { VbaUiHost } from './components/VbaUiHost'
 import type { ConfirmChoice } from './components/ConfirmDialog'
 import { decideOpen } from './lib/openroute'
 
@@ -220,6 +221,9 @@ ${t('sample.md.more')}
   // SpreadsheetEditor 回传的完整工作簿快照（含边框/合并/填充/列宽/图片），用于保存 xlsx
   const [sheetSnapshot, setSheetSnapshot] = useState<SheetData[] | null>(null)
   const [sheetEpoch, setSheetEpoch] = useState(0)
+  // 当前表格文件自带的宏（xlsx/xlsm 宏部件 + VBA 模块）与原 vbaProject.bin，保存时写回文件
+  const [sheetMacros, setSheetMacros] = useState<any[] | null>(null)
+  const [sheetVbaProject, setSheetVbaProject] = useState<string>('')
   // SlideEditor 回传的最新幻灯片快照（EMU 坐标），用于保存 pptx
   const [slideSnapshot, setSlideSnapshot] = useState<SlideData[] | null>(null)
   // 待打开的 PDF（通过 prop 传给 PdfViewer，避免 setTimeout+全局事件竞态导致 loadPdf 未触发）
@@ -422,7 +426,9 @@ ${t('sample.md.more')}
     if (isSheet && sheets && sheets.length) {
       let finalSheets = sheets
       // xlsx 直接走原生读取，完整保留边框/合并/填充等格式（绕开有损的 UDM 中转）
-      if (/\.xlsx?$/i.test(path) && backend) {
+      setSheetMacros(null)
+      setSheetVbaProject('')
+      if (/\.xls[xm]?$/i.test(path) && backend) {
         try {
           // serverPath：远端模式上传时服务端落盘的原件路径（原生读取才能保留全部格式）
           const json = await backend.readXLSX(result.serverPath || path)
@@ -430,6 +436,8 @@ ${t('sample.md.more')}
           if (parsed && Array.isArray(parsed.sheets) && parsed.sheets.length) {
             finalSheets = parsed.sheets
           }
+          if (parsed && Array.isArray(parsed.macros) && parsed.macros.length) setSheetMacros(parsed.macros)
+          if (parsed && typeof parsed.vbaProject === 'string') setSheetVbaProject(parsed.vbaProject)
         } catch (e) {
           console.warn('readXLSX failed, fall back to UDM sheets', e)
         }
@@ -593,7 +601,7 @@ ${t('sample.md.more')}
       const base = window.location.origin
       const input = document.createElement('input')
       input.type = 'file'
-      input.accept = '.xlsx,.xls,.csv'
+      input.accept = '.xlsx,.xlsm,.xls,.csv'
       // E2E 由 playwright setInputFiles 触发；此处只挂 onchange
       input.onchange = async () => {
         const file = input.files?.[0]
@@ -656,6 +664,7 @@ ${t('sample.md.more')}
       activateWindowData({ type: 'document', path, title: t('app.untitled'), doc: emptyDoc })
     } else if (kind === 'spreadsheet') {
       const path = `新建表格-${seq}.xlsx`
+      setSheetMacros(null); setSheetVbaProject('')
       activateWindowData({
         type: 'spreadsheet', path, title: t('app.untitled'),
         sheets: [{ name: t('app.sheet1') || 'Sheet1', cells: {} }],
@@ -1209,7 +1218,7 @@ ${t('sample.md.more')}
     // 远程模式：HTML 文件输入 → 上传
     const input = document.createElement('input')
     input.type = 'file'
-    input.accept = '.docx,.doc,.md,.markdown,.xlsx,.pptx,.pdf'
+    input.accept = '.docx,.doc,.md,.markdown,.xlsx,.xlsm,.pptx,.pdf'
     input.onchange = async () => {
       const file = input.files?.[0]
       if (!file) return
@@ -1545,7 +1554,7 @@ ${t('sample.md.more')}
       if (tab === 'spreadsheet') {
         setLoading(true)
         try {
-          await backend.writeXLSX(filePath, JSON.stringify({ sheets: sheetSnapshot || [] }))
+          await backend.writeXLSX(filePath, JSON.stringify({ sheets: sheetSnapshot || [], ...(sheetMacros && sheetMacros.length ? { macros: sheetMacros } : {}), ...(sheetVbaProject ? { vbaProject: sheetVbaProject } : {}) }))
           showToast(t('app.saved', { name: filePath.split(/[\\/]/).pop() || 'untitled.xlsx' }))
         } catch (e: any) {
           showToast(t('app.saveFailed', { msg: e.message }))
@@ -1633,18 +1642,18 @@ ${t('sample.md.more')}
     // fmt 推断与通用“另存为”对话框之前，否则新建表格会按 docx 过滤器另存、
     // 甚至被 writeDocument 写成 docx（旧实现只判断 filePath 扩展名的遗留 bug）。
     if (tab === 'spreadsheet') {
-      const hasRealXlsxPath = isRealDiskPath(filePath) && /\.xlsx?$/i.test(filePath)
+      const hasRealXlsxPath = isRealDiskPath(filePath) && /\.xls[xm]?$/i.test(filePath)
       let target = filePath
       if (opts.forceDialog || !hasRealXlsxPath) {
         const baseName = filePath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || ''
         const defaultName = baseName || t('app.untitled')
         target = await backend.saveFileDialog(defaultName, 'xlsx')
         if (!target) return // 用户取消
-        if (!/\.xlsx?$/i.test(target)) target += '.xlsx'
+        if (!/\.xls[xm]?$/i.test(target)) target += (filePath.toLowerCase().endsWith('.xlsm') ? '.xlsm' : '.xlsx')
       }
       setLoading(true)
       try {
-        await backend.writeXLSX(target, JSON.stringify({ sheets: sheetSnapshot || [] }))
+        await backend.writeXLSX(target, JSON.stringify({ sheets: sheetSnapshot || [], ...(sheetMacros && sheetMacros.length ? { macros: sheetMacros } : {}), ...(sheetVbaProject ? { vbaProject: sheetVbaProject } : {}) }))
         syncActivePath(target)
         const name = target.split(/[\\/]/).pop() || target
         showToast(t('app.saved', { name }))
@@ -2403,6 +2412,9 @@ ${t('sample.md.more')}
               title={t('app.sheet1')}
               initialSheets={sheetInitial || undefined}
               onSheetsChange={setSheetSnapshot}
+              initialMacros={sheetMacros || undefined}
+              onMacrosChange={(l) => setSheetMacros(l)}
+              filePath={filePath}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
               remoteShareEnabled={remoteShareOn}
               shareId={`${filePath || 'untitled'}-sheet`}
@@ -2623,6 +2635,9 @@ ${t('sample.md.more')}
 
       {/* 应用内文本输入框：替代 WKWebView 不支持的 window.prompt */}
       <AskTextHost />
+
+      {/* VBA 宏界面：MsgBox / InputBox / UserForm 窗口与控件 */}
+      <VbaUiHost />
 
       {/* 底部状态栏 */}
       <footer

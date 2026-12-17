@@ -18,6 +18,8 @@ import { tableEditing, CellSelection, cellAround } from 'prosemirror-tables'
 import { DocTableView, createTableDragResizePlugin, autoFitTable, startRowDragSession } from './tablePlugins'
 import { createTableClickBridge } from './tableClickBridge'
 import { useI18n } from '../../i18n'
+import { MacroDialog } from '../../components/MacroDialog'
+import { registerMacroHost } from '../../lib/macroEngine'
 import ShareDialog from '../../components/ShareDialog'
 import type { ShareInfo } from '../../components/ShareDialog'
 import { CN_FONT_SIZES, resolveFontSizeInput } from '../../lib/cnFontSizes'
@@ -995,6 +997,7 @@ function extractFootnotes(doc: any): FootnoteData[] {
 
 export function DocumentEditor({ document, spellErrors = [], onChange, onManualSpellCheck, spellChecking, zoom: zoomProp, onZoomChange, backend, onToast, initialUnlockHash, onUnlockChange, onSave, remoteShareEnabled, shareId, shareTitle, shareHtmlToLoad, shareSaveUrl, shareReadOnly }: Props) {
   const { t, tf, lang } = useI18n()
+  const [macroOpen, setMacroOpen] = useState(false)
 
   // 系统字体库 — 通过 queryLocalFonts() 补充系统已安装字体。
   // 注意：queryLocalFonts 在 WebView2 下返回的 family 多为英文/音译名（如 SimSun），
@@ -1049,6 +1052,77 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const pageRef = useRef<HTMLDivElement>(null)
   const sheetsLayerRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
+  // ---- JS 宏 API：通过宏对话框的脚本操作当前文档 ----
+  const macroApiRef = useRef<any>(null)
+  macroApiRef.current = {
+    getText: () => {
+      const v = viewRef.current; if (!v) return ''
+      return v.state.doc.textBetween(0, v.state.doc.content.size, '\n', '\n')
+    },
+    getParagraphCount: () => {
+      const v = viewRef.current; if (!v) return 0
+      let n = 0
+      v.state.doc.descendants(node => { if (node.type.name === 'paragraph' || node.type.name === 'heading') n++ })
+      return n
+    },
+    getSelectionText: () => {
+      const v = viewRef.current; if (!v) return ''
+      const { from, to } = v.state.selection
+      return v.state.doc.textBetween(from, to, '\n')
+    },
+    insertText: (text: any) => {
+      const v = viewRef.current; if (!v) return
+      const str = String(text == null ? '' : text)
+      const { from, to } = v.state.selection
+      v.dispatch(v.state.tr.insertText(str, from, to))
+    },
+    appendParagraph: (text: any) => {
+      const v = viewRef.current; if (!v) return
+      const { schema } = v.state
+      if (!schema.nodes.paragraph) return
+      const lines = String(text == null ? '' : text).split('\n')
+      const tr = v.state.tr
+      for (const line of lines) {
+        const node = schema.nodes.paragraph.create(null, line ? schema.text(line) : null)
+        tr.insert(tr.doc.content.size, node)
+      }
+      v.dispatch(tr)
+    },
+    replaceAll: (find: any, replace: any) => {
+      const v = viewRef.current; if (!v) return 0
+      const f = String(find == null ? '' : find)
+      const rpl = String(replace == null ? '' : replace)
+      if (!f) return 0
+      const { schema } = v.state
+      const hits: Array<{ pos: number; node: any }> = []
+      v.state.doc.descendants((node, pos) => {
+        if (node.isText && node.text && node.text.includes(f)) hits.push({ pos, node })
+        return true
+      })
+      const tr = v.state.tr
+      let count = 0
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const { pos, node } = hits[i]
+        const parts = node.text.split(f)
+        count += parts.length - 1
+        const nt = parts.join(rpl)
+        if (!nt) tr.delete(pos, pos + node.nodeSize)
+        else if (nt !== node.text) tr.replaceWith(pos, pos + node.nodeSize, schema.text(nt, node.marks))
+      }
+      if (tr.docChanged) v.dispatch(tr)
+      return count
+    },
+    insertPageBreak: () => {
+      const v = viewRef.current; if (!v) return
+      const pb = v.state.schema.nodes.page_break
+      if (!pb) return
+      v.dispatch(v.state.tr.replaceSelectionWith(pb.create()))
+    },
+  }
+  useEffect(() => {
+    registerMacroHost('document', () => macroApiRef.current)
+    return () => registerMacroHost('document', null)
+  }, [])
   const [shareSaving, setShareSaving] = useState(false)
   const shareSavingRef = useRef(false)
   const doShareSave = async () => {
@@ -4651,6 +4725,8 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
         </div>
       )}
 
+      {macroOpen && <MacroDialog kind="document" onClose={() => setMacroOpen(false)} />}
+
       {/* Ribbon Tab 栏 — 可横向滚动，右侧操作按钮固定 */}
       <div className="flex items-center px-1 sm:px-2 flex-shrink-0 border-b" style={{ background: 'var(--color-surface)', borderColor: 'var(--color-border)', position: 'relative', zIndex: 45, '--wails-draggable': 'drag' as any } as any}>
         <div className="ribbon-tab-scroll">
@@ -5265,6 +5341,9 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             </div>
             <RibbonButton icon="+" label={t('doc.zoomIn')} onClick={() => setZoom(Math.min(300, zoom + 10))} />
             <RibbonButton icon="▮" label="100%" onClick={() => setZoom(100)} />
+          </RibbonGroup>
+          <RibbonGroup label={tf('doc.macroGroup', '宏')}>
+            <RibbonButton icon="⚙️" label={tf('doc.macro', '宏')} onClick={() => setMacroOpen(true)} title={tf('doc.macroTitle', '编辑并运行 JS 宏（自动化重复操作）')} />
           </RibbonGroup>
           {/* 背景色 / 护眼模式 */}
           <RibbonGroup label={t('doc.pageBg')}>

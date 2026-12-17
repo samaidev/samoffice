@@ -65,12 +65,18 @@ type sheetJSON struct {
 	Images []imageJSON `json:"images,omitempty"`
 	// Charts 浮动图表列表（round61：完整模型 + graphicFrame 锚点）
 	Charts []chartJSON `json:"charts,omitempty"`
+	// Controls 窗体控件列表（round69：按钮/复选框/选项按钮/组合框/列表框/微调项/标签）
+	Controls []controlJSON `json:"controls,omitempty"`
 }
 
 // imageJSON（浮动图片完整模型）round60 起迁移到 pictures.go。
 
 type workbookJSON struct {
 	Sheets []sheetJSON `json:"sheets"`
+	// Macros 工作簿内的宏（自定义部件 + 从 vbaProject.bin 提取的 VBA 模块）
+	Macros []macroJSON `json:"macros,omitempty"`
+	// VBAProject 原 vbaProject.bin 的 base64（保存时原样写回，保持 .xlsm 在 Excel 中可用）
+	VBAProject string `json:"vbaProject,omitempty"`
 }
 
 // numericCellRe 匹配 Excel 会识别为数字的文本：可选负号、无前导零整数/小数、
@@ -309,6 +315,19 @@ func ReadXLSXBytes(data []byte) (string, error) {
 		}
 		out.Sheets = append(out.Sheets, sj)
 	}
+	// 读取文件内宏部件与 VBA 工程（vbaProject.bin → 模块源码 → 宏条目）
+	if macros, vbaB64 := readMacrosFromZip(data); len(macros) > 0 || vbaB64 != "" {
+		out.Macros = macros
+		out.VBAProject = vbaB64
+	}
+	// 读取窗体控件部件（customXml/samoffice-controls.json → 按表名挂回各 sheet）
+	if ctlBySheet := readControlsFromZip(data); len(ctlBySheet) > 0 {
+		for i := range out.Sheets {
+			if list := ctlBySheet[out.Sheets[i].Name]; len(list) > 0 {
+				out.Sheets[i].Controls = list
+			}
+		}
+	}
 
 	b, err := json.Marshal(out)
 	if err != nil {
@@ -495,6 +514,7 @@ func WriteXLSXBytes(jsonStr string) ([]byte, error) {
 	picPlans := map[string]*drawingPlan{}
 
 	sheetNames := f.GetSheetList()
+	controlsBySheet := map[string][]controlJSON{}
 	first := true
 	for _, sj := range wb.Sheets {
 		name := sj.Name
@@ -593,6 +613,9 @@ func WriteXLSXBytes(jsonStr string) ([]byte, error) {
 			f.MergeCell(sheetName, startRef, endRef)
 		}
 
+		if len(sj.Controls) > 0 {
+			controlsBySheet[sheetName] = sj.Controls
+		}
 		// 数据验证（下拉列表）：valid 字段写为 list 类型 DataValidation
 		writeValidations(f, sheetName, &sj)
 		// 列宽 / 行高 / 冻结窗格 / 打印标题行（sheet 级元数据）
@@ -619,6 +642,18 @@ func WriteXLSXBytes(jsonStr string) ([]byte, error) {
 	if len(picPlans) > 0 {
 		if out, err = rewriteDrawings(out, picPlans); err != nil {
 			return nil, fmt.Errorf("rewrite drawings: %w", err)
+		}
+	}
+	// 写回宏：自定义部件 customXml/samoffice-macros.json 与原 vbaProject.bin
+	if len(wb.Macros) > 0 || wb.VBAProject != "" {
+		if out, err = injectMacrosToZip(out, wb.Macros, wb.VBAProject); err != nil {
+			return nil, fmt.Errorf("inject macros: %w", err)
+		}
+	}
+	// 写回窗体控件：自定义部件 customXml/samoffice-controls.json
+	if len(controlsBySheet) > 0 {
+		if out, err = injectControlsToZip(out, controlsBySheet); err != nil {
+			return nil, fmt.Errorf("inject controls: %w", err)
 		}
 	}
 	return out, nil
@@ -954,6 +989,10 @@ func applyValidations(f *excelize.File, sheet string, sj *sheetJSON) {
 		}
 		list := literalList(dv.Formula1)
 		if list == "" {
+			// 引用区域（=A1:A5 / =Sheet2!$A$1:$A$3）→ 读取单元格值拼接为字面列表
+			list = resolveListFormula(f, sheet, dv.Formula1)
+		}
+		if list == "" {
 			continue
 		}
 		for _, rc := range expandSqref(dv.Sqref, sj.Rows, sj.Cols) {
@@ -985,6 +1024,65 @@ func literalList(formula1 string) string {
 		return ""
 	}
 	return s
+}
+
+// resolveListFormula 把数据验证的引用区域（含跨表引用）解析为逗号分隔的字面
+// 列表；非区域引用或无法解析时返回空串。读取上限 1000 行 × 50 列，防整列验证爆内存。
+func resolveListFormula(f *excelize.File, sheet, formula1 string) string {
+	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(formula1), "="))
+	if s == "" {
+		return ""
+	}
+	if len(s) >= 2 && strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	refSheet := sheet
+	refPart := s
+	if bang := strings.LastIndex(s, "!"); bang >= 0 {
+		refSheet = strings.Trim(s[:bang], "'")
+		refPart = strings.TrimSpace(s[bang+1:])
+	}
+	if !cellRangeRefPattern.MatchString(refPart) {
+		return ""
+	}
+	bounds := strings.SplitN(refPart, ":", 2)
+	c1, r1, err := excelize.CellNameToCoordinates(strings.TrimSpace(bounds[0]))
+	if err != nil {
+		return ""
+	}
+	c2, r2 := c1, r1
+	if len(bounds) == 2 {
+		if c2, r2, err = excelize.CellNameToCoordinates(strings.TrimSpace(bounds[1])); err != nil {
+			return ""
+		}
+	}
+	if r2 < r1 {
+		r1, r2 = r2, r1
+	}
+	if c2 < c1 {
+		c1, c2 = c2, c1
+	}
+	if r2-r1 > 1000 || c2-c1 > 50 {
+		return ""
+	}
+	var vals []string
+	for r := r1; r <= r2 && len(vals) < 500; r++ {
+		for c := c1; c <= c2 && len(vals) < 500; c++ {
+			ref, cerr := excelize.CoordinatesToCellName(c, r)
+			if cerr != nil {
+				continue
+			}
+			v, verr := f.GetCellValue(refSheet, ref)
+			if verr != nil {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			if v != "" {
+				vals = append(vals, v)
+			}
+		}
+	}
+	return strings.Join(vals, ",")
 }
 
 // cellRangeRefPattern 匹配单元格/区域引用（$A$1、A1:B2、$C$3:$D$4）。

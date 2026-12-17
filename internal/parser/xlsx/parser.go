@@ -10,8 +10,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/zai/samoffice/internal/excelizelite"
 	"github.com/zai/samoffice/internal/core"
+	"github.com/zai/samoffice/internal/excelizelite"
 )
 
 // ---- styles.xml 镜像结构（颜色/字体/边框/填充解析所需字段）----
@@ -151,10 +151,11 @@ type Parser struct{}
 
 func New() *Parser { return &Parser{} }
 
-func (p *Parser) Supported() []string { return []string{".xlsx"} }
+func (p *Parser) Supported() []string { return []string{".xlsx", ".xlsm"} }
 
 func (p *Parser) CanParse(path string, header []byte) bool {
-	return strings.HasSuffix(strings.ToLower(path), ".xlsx")
+	low := strings.ToLower(path)
+	return strings.HasSuffix(low, ".xlsx") || strings.HasSuffix(low, ".xlsm")
 }
 
 // Parse 解析 xlsx 为 UDM

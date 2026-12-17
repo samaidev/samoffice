@@ -165,7 +165,7 @@ export function tablesToSheets(doc: any): SheetData[] | null {
 
 // 判断路径是否应走表格（电子表格）视图
 export function isSpreadsheetPath(path: string): boolean {
-  return /\.(xlsx|xls|csv)$/i.test(path || '')
+  return /\.(xlsx|xlsm|xls|csv)$/i.test(path || '')
 }
 
 // Markdown 文件 → MD 标签页（分屏编辑 + 实时预览）

@@ -182,7 +182,7 @@ func tryEarlySingleInstance() bool {
 // 会匹配失败导致 pending 不写入、第二实例不退。
 func documentArgs(args []string) []string {
 	suffixes := []string{
-		".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".csv", ".tsv",
+		".docx", ".doc", ".xlsx", ".xlsm", ".xls", ".pptx", ".ppt", ".csv", ".tsv",
 		".pdf", ".md", ".markdown", ".html", ".htm", ".txt", ".sam",
 	}
 	files := []string{}
@@ -554,7 +554,7 @@ func (a *App) GetStartupArgs() []string {
 	for _, arg := range a.startupArgs {
 		lower := strings.ToLower(arg)
 		if strings.HasSuffix(lower, ".docx") || strings.HasSuffix(lower, ".doc") ||
-			strings.HasSuffix(lower, ".xlsx") || strings.HasSuffix(lower, ".xls") ||
+			strings.HasSuffix(lower, ".xlsx") || strings.HasSuffix(lower, ".xlsm") || strings.HasSuffix(lower, ".xls") ||
 			strings.HasSuffix(lower, ".csv") || strings.HasSuffix(lower, ".tsv") ||
 			strings.HasSuffix(lower, ".pptx") || strings.HasSuffix(lower, ".ppt") ||
 			strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".markdown") ||
@@ -721,6 +721,8 @@ func (a *App) startHTTPServer() {
 		r.GET("/api/shared/status", a.sharedoc.StatusHandler())
 	}
 	r.GET("/api/doc/local", h.LocalFileOpen)
+	// VBA 宏解释器桥接：网络请求代理、文件读写、文件对话框
+	a.registerVbaBridge(r)
 	// officelib：智能体直创 API（/api/lib/doc|xls|ppt|pdf/create 与 print），
 	// 与前端"API"按钮的文档（frontend/public/SamOffice-API.md）保持一致。
 	officelib.Register(r)

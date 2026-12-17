@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { askText } from '../../lib/askText'
+import { MacroDialog } from '../../components/MacroDialog'
+import { registerMacroHost, runMacro } from '../../lib/macroEngine'
 import { useI18n } from '../../i18n'
 import { CN_FONT_SIZES } from '../../lib/cnFontSizes'
 import { PrintDialog, PAPER_SIZES } from '../../components/PrintDialog'
@@ -7,6 +9,12 @@ import ShareDialog from '../../components/ShareDialog'
 import { useDocShare } from '../../hooks/useDocShare'
 import { copyText } from '../../lib/clipboard'
 import PictureLayer from './PictureLayer'
+import ControlLayer, { ControlActionReq } from './ControlLayer'
+import ControlDialog from './ControlDialog'
+import {
+  SheetControl, ControlJSON, ControlView, ControlType, ctlFromJSON, ctlToJSON, makeControl,
+  controlRect, setControlRect, pointFromXY, parseRefCell, parseRefRange, cellValueTruthy, controlTypeName,
+} from './controls'
 import PictureRibbon, { PicCommand } from './PictureRibbon'
 import PicturePane from './PicturePane'
 import IconLibrary from './IconLibrary'
@@ -68,6 +76,8 @@ interface SheetSnapshot {
   images?: SheetPictureJSON[]
   // charts：浮动图表（round61 完整模型，与 io.go chartJSON 对应）
   charts?: ChartSpecJSON[]
+  // controls：窗体控件（round69：按钮/复选框/选项按钮/组合框/列表框/微调项/标签）
+  controls?: ControlJSON[]
 }
 // 快照回传类型（rows/cols 必填，另带 sheet 级元数据）
 interface SheetSnapshotOut extends SheetSnapshot { rows: number; cols: number }
@@ -81,6 +91,11 @@ interface Props {
   onSheetsChange?: (snapshot: SheetSnapshotOut[]) => void
   // 功能区「保存」按钮：由 App 注入（与 Files > 保存 / Ctrl+S 走同一条路径）
   onSave?: () => void
+  // 工作簿内自带的宏（来自 xlsx/xlsm 文件）及保存时的回写回调
+  initialMacros?: any[]
+  onMacrosChange?: (list: any[]) => void
+  // 当前打开的文件路径（VBA 宏的 ThisWorkbook.Path / 相对路径文件操作使用）
+  filePath?: string
   // === 公网分享（aitun.cc） ===
   remoteShareEnabled?: boolean
   shareId?: string
@@ -656,7 +671,7 @@ function evalFormula(expr: string, data: Record<string, Cell>): number | string 
   }
 }
 
-export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, initialSheets, onSheetsChange, onSave, remoteShareEnabled, shareId, shareTitle, onToast }: Props) {
+export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, initialSheets, onSheetsChange, onSave, initialMacros, onMacrosChange, filePath, remoteShareEnabled, shareId, shareTitle, onToast }: Props) {
   const { t, tf, lang } = useI18n()
 
   // 初始 sheet 标签：有外部数据时按传入的 sheet 名，否则给默认两个空 sheet
@@ -719,7 +734,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   const [colorMode, setColorMode] = useState<'font' | 'fill' | 'border'>('font')
   // round53（问题1）：右键菜单来源 —— cell=单元格 / col=列标头 / row=行标头 / pic=浮动图片。
   // 标头右键对齐 MS Excel：先选中整列/整行（已在选区内则保留多选），再弹对应菜单。
-  const [menu, setMenu] = useState<{ x: number; y: number; r: number; c: number; kind?: 'cell' | 'col' | 'row' | 'pic' | 'chart'; picId?: string } | null>(null)
+  const [menu, setMenu] = useState<{ x: number; y: number; r: number; c: number; kind?: 'cell' | 'col' | 'row' | 'pic' | 'chart' | 'control'; picId?: string } | null>(null)
   const [clipboard, setClipboard] = useState<{ r1: number; c1: number; r2: number; c2: number; cells: Record<string, Cell>; isCut: boolean } | null>(null)
   // 上次「表格内复制」写入系统剪贴板的文本，用于区分内部复制与外部复制
   const lastCopyTextRef = useRef<string>('')
@@ -824,6 +839,18 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     })
     return init
   })
+  // round69：每表窗体控件（按钮/复选框/选项按钮/组合框/列表框/微调项/标签）
+  const [sheetControls, setSheetControls] = useState<Record<number, SheetControl[]>>(() => {
+    const init: Record<number, SheetControl[]> = {}
+    if (initialSheets) initialSheets.forEach((s, i) => {
+      const list = (s.controls || []).map(c => ctlFromJSON(c))
+      if (list.length) init[i + 1] = list
+    })
+    return init
+  })
+  // 当前选中的窗体控件 / 打开「设置控件格式」的控件 id
+  const [selCtl, setSelCtl] = useState<string | null>(null)
+  const [ctlDialog, setCtlDialog] = useState<string | null>(null)
   // round54：每表打印标题行数（_xlnm.Print_Titles，打印预览每页顶端重复）
   const [sheetPrintTitles, setSheetPrintTitles] = useState<Record<number, number>>(() => {
     const init: Record<number, number> = {}
@@ -943,10 +970,12 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
         const c2 = c.rangeRef ? absRefsForSeries(refreshChartSeries(c, chartAcc), chartAcc) : c
         return chartToJSON(c2)
       }),
+      // 窗体控件（round69）
+      ...((sheetControls[s.id] || []).length ? { controls: (sheetControls[s.id] || []).map(c => ctlToJSON(c)) } : {}),
     }))
     onSheetsChange(snapshot)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sheetData, sheets, rows, cols, colWidths, rowHeights, sheetImages, sheetCharts, sheetFreeze, sheetPrintTitles])
+  }, [sheetData, sheets, rows, cols, colWidths, rowHeights, sheetImages, sheetCharts, sheetFreeze, sheetPrintTitles, sheetControls])
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>('home')
   const [zoom, setZoom] = useState(100)
   const [showChartPanel, setShowChartPanel] = useState(false)
@@ -978,11 +1007,18 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   const [showPicInsertPanel, setShowPicInsertPanel] = useState(false)
   const anyPanelOpen = showChartPanel || showShapePanel || showFuncPanel || showCondPanel || showValidPanel || showColorPopup || showFreezePanel || showPicInsertPanel
   const [validList, setValidList] = useState('')
+  // 数据验证下拉弹出框（当前打开列表的单元格）
+  const [validDrop, setValidDrop] = useState<{ r: number; c: number } | null>(null)
   const [printDialogOpen, setPrintDialogOpen] = useState(false)
   // round56：打印选定区域 —— 打开前把当前选区渲染成 HTML 表格快照
   const [printSelectionHTML, setPrintSelectionHTML] = useState<string | null>(null)
   // round57：分页预览视图（覆盖层）—— 命名避让既有 viewMode（公式栏/编辑态）
   const [pbViewMode, setPbViewMode] = useState<'edit' | 'pages'>('edit')
+  const [macroOpen, setMacroOpen] = useState(false)
+  const [wbMacros, setWbMacros] = useState<any[]>(() => (initialMacros || []).map((m: any, i: number) => ({
+    id: m.id || `file_${i}_${m.name}`, name: m.name, code: m.code, lang: m.lang || 'js',
+    kind: 'spreadsheet', updatedAt: m.updatedAt || 0,
+  })))
   // round57：Excel 打印视图构建（打印预览 / 拼版打印 / 分页预览共用）。
   // 从 renderPreview 回调原样抽出：真实单元格样式 + 分页 + 标题行重复（round51/54），
   // 每版页数拼版（round57）见函数尾部 papers 分组。
@@ -1236,18 +1272,32 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   const lastCondRef = useRef<null | (() => void)>(null)
   const lastImportRef = useRef<null | (() => void)>(null)
 
+  // 点击外部关闭数据验证下拉
+  useEffect(() => {
+    if (!validDrop) return
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null
+      if (t && t.closest && t.closest('[data-testid="valid-dropdown"], [data-testid="valid-arrow"], [data-testid="valid-edit-arrow"]')) return
+      setValidDrop(null)
+    }
+    document.addEventListener('mousedown', onDown, true)
+    return () => document.removeEventListener('mousedown', onDown, true)
+  }, [validDrop])
+
   // Escape 关闭查找条与所有弹出面板
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
+      if (validDrop) { setValidDrop(null); e.preventDefault(); return }
       if (findBar) { setFindBar(null); e.preventDefault(); return }
       if (cropPic) { setCropPic(null); e.preventDefault(); return }
+      if (selCtl) { setSelCtl(null); e.preventDefault(); return }
       if (selPics.length) { selectPics([]); e.preventDefault(); return }
       if (anyPanelOpen) { closeAllPanels(); e.preventDefault() }
     }
     window.addEventListener('keydown', onEsc)
     return () => window.removeEventListener('keydown', onEsc)
-  }, [anyPanelOpen, findBar, cropPic, selPics])
+  }, [anyPanelOpen, findBar, cropPic, selPics, selCtl, validDrop])
 
   // === 全局快捷键：撤销/重做、复制/剪切/粘贴、字体、清除、创建表、导航 ===
   useEffect(() => {
@@ -1323,11 +1373,22 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
       // 创建表（Excel 的 Ctrl+L）
       if (!inInput && mod && key === 'l') { e.preventDefault(); createTable(); return }
 
-      // 清除内容（Delete / Backspace，仅在非输入框时）；选中浮动图片时优先删图
+      // 清除内容（Delete / Backspace，仅在非输入框时）；选中浮动图片/窗体控件时优先删除对象
       if (!mod && (key === 'delete' || key === 'backspace') && !inInput) {
         e.preventDefault()
+        if (selCtl) { removeControl(selCtl); return }
         if (selPics.length) { removePics(); return }
         clearCellsContent(); return
+      }
+      // 窗体控件选中时方向键微移（1px；Shift=10px）
+      if (!mod && !inInput && selCtl && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        e.preventDefault()
+        const step = e.shiftKey ? 10 : 1
+        if (e.key === 'ArrowUp') nudgeControl(0, -step)
+        if (e.key === 'ArrowDown') nudgeControl(0, step)
+        if (e.key === 'ArrowLeft') nudgeControl(-step, 0)
+        if (e.key === 'ArrowRight') nudgeControl(step, 0)
+        return
       }
 
       // round60：图片选中时的方向键 = 微移图片（1px；Shift=10px；Ctrl=吸附格线），
@@ -1348,6 +1409,15 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
         if (e.key === 'ArrowLeft') nudgePics(-1, 0, true)
         if (e.key === 'ArrowRight') nudgePics(1, 0, true)
         return
+      }
+      // Alt+↓：打开活动单元格的数据验证下拉（对齐 Excel）
+      if (!inInput && e.altKey && e.key === 'ArrowDown') {
+        const ccell = getCell(active.r, active.c)
+        if (ccell.valid) {
+          e.preventDefault(); e.stopPropagation()
+          setValidDrop({ r: active.r, c: active.c })
+          return
+        }
       }
 
       // 单元格导航（方向键 / Tab / Enter），仅在非输入框时拦截
@@ -1393,7 +1463,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [active, selection, clipboard, rows, cols, data, sheets, past, future, selPics, sheetImages, activeId, cropPic])
+  }, [active, selection, clipboard, rows, cols, data, sheets, past, future, selPics, sheetImages, activeId, cropPic, selCtl])
 
   // 鼠标在表格外松开时也结束选区拖拽（并结束公式引用/多区域/行列头拖拽）
   useEffect(() => {
@@ -1448,6 +1518,396 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     // String() 防护：异常类型（如历史遗留的数组 value）不再让格式引擎抛错导致渲染崩溃
     return applyNumFmt(cell.value == null ? '' : String(cell.value), cell.fmt)
   }
+  // ---- JS 宏 API：通过宏对话框的脚本操作当前表格 ----
+  const macroApiRef = useRef<any>(null)
+  const macroDataRef = useRef<Record<string, Cell>>(data)
+  macroDataRef.current = data
+  const macroA1 = (ref: string) => {
+    const m = /^\$?([A-Za-z]+)\$?(\d+)$/.exec(String(ref).trim())
+    if (!m) throw new Error('单元格地址无效: ' + ref)
+    let c = 0
+    for (const ch of m[1].toUpperCase()) c = c * 26 + (ch.charCodeAt(0) - 64)
+    return { r: parseInt(m[2], 10) - 1, c: c - 1 }
+  }
+  const macroRange = (range: string) => {
+    const parts = String(range).split(':')
+    const a = macroA1(parts[0]); const b = parts[1] ? macroA1(parts[1]) : a
+    return { r1: Math.min(a.r, b.r), r2: Math.max(a.r, b.r), c1: Math.min(a.c, b.c), c2: Math.max(a.c, b.c) }
+  }
+  const macroPatch = (updates: Array<{ r: number; c: number; patch: Partial<Cell> }>) => {
+    if (!updates.length) return
+    pushHistory()
+    const next = { ...macroDataRef.current }
+    let maxR = 0, maxC = 0
+    for (const u of updates) {
+      const k = `${u.r}-${u.c}`
+      next[k] = { ...(next[k] || { value: '' }), ...u.patch }
+      if (u.r + 1 > maxR) maxR = u.r + 1
+      if (u.c + 1 > maxC) maxC = u.c + 1
+    }
+    macroDataRef.current = next
+    setData(next)
+    try { ensureGrid(maxR, maxC) } catch { /* 扩表失败不影响写入 */ }
+  }
+  const macroSheetsRef = useRef(sheets); macroSheetsRef.current = sheets
+  const macroSheetDataRef = useRef(sheetData); macroSheetDataRef.current = sheetData
+  const colWidthsRef = useRef(colWidths); colWidthsRef.current = colWidths
+  const rowHeightsRef = useRef(rowHeights); rowHeightsRef.current = rowHeights
+  const vbaPatch = (sheetName: string, r: number, c: number, patch: Partial<Cell>) => {
+    const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+    if (!sh) throw new Error('工作表不存在: ' + sheetName)
+    const key = `${r}-${c}`
+    if (sh.active) { macroPatch([{ r, c, patch }]); return }
+    const curData = macroSheetDataRef.current[sh.id] || {}
+    const next = { ...curData, [key]: { ...(curData[key] || { value: '' }), ...patch } }
+    macroSheetDataRef.current = { ...macroSheetDataRef.current, [sh.id]: next }
+    setSheetData(sd => ({ ...sd, [sh.id]: next }))
+  }
+  macroApiRef.current = {
+    // ---- VBA 子集引擎所需的表格代理 ----
+    vbaSheetNames: () => macroSheetsRef.current.map(x => x.name),
+    vbaGetCell: (sheetName: string, r: number, c: number) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) return ''
+      const key = `${r}-${c}`
+      if (sh.active) return macroDataRef.current[key]?.value ?? ''
+      return macroSheetDataRef.current[sh.id]?.[key]?.value ?? ''
+    },
+    vbaSetCell: (sheetName: string, r: number, c: number, v: any) => {
+      vbaPatch(sheetName, r, c, { formula: '', value: v == null ? '' : String(v) })
+    },
+    vbaSetNumberFormat: (sheetName: string, r: number, c: number, f: string) => {
+      vbaPatch(sheetName, r, c, { fmt: f || undefined })
+    },
+    vbaGetFormula: (sheetName: string, r: number, c: number) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) return ''
+      const key = `${r}-${c}`
+      if (sh.active) return macroDataRef.current[key]?.formula || ''
+      return macroSheetDataRef.current[sh.id]?.[key]?.formula || ''
+    },
+    vbaSetFormula: (sheetName: string, r: number, c: number, f: string) => {
+      vbaPatch(sheetName, r, c, { formula: f || '', value: '' })
+    },
+    vbaGetCellStyle: (sheetName: string, r: number, c: number) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) return {}
+      const key = `${r}-${c}`
+      const cell: any = sh.active ? macroDataRef.current[key] : macroSheetDataRef.current[sh.id]?.[key]
+      if (!cell) return {}
+      const out: Record<string, any> = {}
+      for (const k of ['bold', 'italic', 'under', 'strike', 'color', 'bg', 'fontSize', 'fontFamily', 'align', 'valign', 'wrap', 'border', 'borderColor', 'fmt', 'valid', 'mergeRange', 'hiddenBy']) {
+        if (cell[k] !== undefined) out[k] = cell[k]
+      }
+      return out
+    },
+    vbaSetCellStyle: (sheetName: string, r: number, c: number, patch: Record<string, any>) => {
+      vbaPatch(sheetName, r, c, patch as Partial<Cell>)
+    },
+    vbaGetUsedRange: (sheetName: string) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) return { rows: 1, cols: 1 }
+      const cells = sh.active ? macroDataRef.current : (macroSheetDataRef.current[sh.id] || {})
+      let maxR = 0, maxC = 0
+      for (const k of Object.keys(cells)) {
+        const cell: any = cells[k]
+        if (!cell) continue
+        const hasContent = (cell.value !== undefined && cell.value !== '') || cell.formula || cell.bg || cell.border || cell.valid || cell.mergeRange || cell.hiddenBy || cell.bold || cell.italic || cell.color || cell.fmt
+        if (!hasContent) continue
+        const [r, c] = k.split('-').map(Number)
+        if (r + 1 > maxR) maxR = r + 1
+        if (c + 1 > maxC) maxC = c + 1
+      }
+      return { rows: Math.max(1, maxR), cols: Math.max(1, maxC) }
+    },
+    vbaGetSelection: () => ({
+      active: { r: active.r, c: active.c },
+      r1: selection.r1, c1: selection.c1, r2: selection.r2, c2: selection.c2,
+    }),
+    vbaSelect: (sheetName: string, r1: number, c1: number, r2: number, c2: number) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) throw new Error('工作表不存在: ' + sheetName)
+      if (!sh.active) switchSheet(sh.id)
+      const nr1 = Math.min(r1, r2) - 1, nc1 = Math.min(c1, c2) - 1
+      const nr2 = Math.max(r1, r2) - 1, nc2 = Math.max(c1, c2) - 1
+      setActive({ r: nr1, c: nc1 })
+      setSelection({ r1: nr1, c1: nc1, r2: nr2, c2: nc2, mode: 'cell' })
+      try { ensureGrid(nr2 + 2, nc2 + 2) } catch { /* 扩表失败忽略 */ }
+    },
+    vbaGetActiveSheet: () => macroSheetsRef.current.find(x => x.active)?.name || macroSheetsRef.current[0]?.name || '',
+    vbaActivateSheet: (name: string) => {
+      const sh = macroSheetsRef.current.find(x => x.name === name || x.name.toLowerCase() === String(name).toLowerCase())
+      if (!sh) throw new Error('工作表不存在: ' + name)
+      switchSheet(sh.id)
+    },
+    vbaAddSheet: () => {
+      const curSheets = macroSheetsRef.current
+      const id = Math.max(0, ...curSheets.map(s => s.id)) + 1
+      let nm = `Sheet${id}`
+      let suffix = 1
+      while (curSheets.some(s => s.name.toLowerCase() === nm.toLowerCase())) nm = `Sheet${id}_${suffix++}`
+      const prevActive = curSheets.find(s => s.active)
+      const nextSheetData = { ...macroSheetDataRef.current }
+      if (prevActive) nextSheetData[prevActive.id] = macroDataRef.current
+      nextSheetData[id] = {}
+      macroSheetDataRef.current = nextSheetData
+      setSheetData(nextSheetData)
+      const nextSheets = [...curSheets.map(s => ({ ...s, active: false })), { id, name: nm, active: true }]
+      macroSheetsRef.current = nextSheets
+      setSheets(nextSheets)
+      macroDataRef.current = {}
+      setData({})
+      setActive({ r: 0, c: 0 })
+      setSelection({ r1: 0, c1: 0, r2: 0, c2: 0, mode: 'cell' })
+      return nm
+    },
+    vbaDeleteSheet: (name: string) => {
+      const curSheets = macroSheetsRef.current
+      const sh = curSheets.find(x => x.name === name || x.name.toLowerCase() === String(name).toLowerCase())
+      if (!sh) throw new Error('工作表不存在: ' + name)
+      if (curSheets.length <= 1) throw new Error('不能删除唯一的工作表')
+      const remaining = curSheets.filter(x => x.id !== sh.id)
+      const nextSheetData = { ...macroSheetDataRef.current }
+      delete nextSheetData[sh.id]
+      macroSheetDataRef.current = nextSheetData
+      setSheetData(nextSheetData)
+      if (sh.active) {
+        const nextActiveId = remaining[0].id
+        const nextSheets = remaining.map((s, i) => ({ ...s, active: i === 0 }))
+        macroSheetsRef.current = nextSheets
+        setSheets(nextSheets)
+        macroDataRef.current = nextSheetData[nextActiveId] || {}
+        setData(nextSheetData[nextActiveId] || {})
+        setActive({ r: 0, c: 0 })
+        setSelection({ r1: 0, c1: 0, r2: 0, c2: 0, mode: 'cell' })
+      } else {
+        const nextSheets = remaining.map(s => ({ ...s }))
+        macroSheetsRef.current = nextSheets
+        setSheets(nextSheets)
+      }
+    },
+    vbaRenameSheet: (oldName: string, newName: string) => {
+      const curSheets = macroSheetsRef.current
+      const sh = curSheets.find(x => x.name === oldName || x.name.toLowerCase() === String(oldName).toLowerCase())
+      if (!sh) throw new Error('工作表不存在: ' + oldName)
+      const nm = String(newName || '').trim()
+      if (!nm) throw new Error('工作表名不能为空')
+      if (curSheets.some(x => x.id !== sh.id && x.name.toLowerCase() === nm.toLowerCase())) throw new Error('工作表名已存在: ' + nm)
+      const nextSheets = curSheets.map(x => (x.id === sh.id ? { ...x, name: nm } : x))
+      macroSheetsRef.current = nextSheets
+      setSheets(nextSheets)
+    },
+    vbaGetColWidth: (sheetName: string, c: number) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) return 80
+      return (colWidthsRef.current[sh.id] || {})[c] ?? 80
+    },
+    vbaSetColWidth: (sheetName: string, c: number, w: number) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) return
+      setColWidths(m => ({ ...m, [sh.id]: { ...(m[sh.id] || {}), [c]: w } }))
+    },
+    vbaGetRowHeight: (sheetName: string, r: number) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) return 28
+      return (rowHeightsRef.current[sh.id] || {})[r] ?? 28
+    },
+    vbaSetRowHeight: (sheetName: string, r: number, h: number) => {
+      const sh = macroSheetsRef.current.find(x => x.name === sheetName)
+      if (!sh) return
+      setRowHeights(m => ({ ...m, [sh.id]: { ...(m[sh.id] || {}), [r]: h } }))
+    },
+    // ---- round69：工作表窗体控件（Shapes / Buttons / CheckBoxes / OptionButtons / DropDowns ...）----
+    vbaGetControls: (sheetName: string) => vbaGetControlsList(sheetName),
+    vbaAddControl: (sheetName: string, spec: any) => {
+      const sh = macroSheetsRef.current.find(x => x.name.toLowerCase() === String(sheetName).toLowerCase())
+      if (!sh) throw new Error('工作表不存在: ' + sheetName)
+      const g = geomForSheet(sh.id)
+      const curList = sheetControlsRef.current[sh.id] || []
+      const type = ((spec && spec.type) || 'button') as ControlType
+      const base = makeControl(type, curList, g, 0, 0)
+      const merged: any = { ...ctlToJSON(base), ...(spec || {}), id: base.id }
+      merged.name = String((spec && spec.name) || base.name)
+      merged.w = Math.max(8, Number(spec && spec.w) || base.w)
+      merged.h = Math.max(8, Number(spec && spec.h) || base.h)
+      if ((spec && spec.x !== undefined) || (spec && spec.y !== undefined)) {
+        merged.from = pointFromXY(g, Number((spec && spec.x) || 0), Number((spec && spec.y) || 0))
+      }
+      const ctl = ctlFromJSON(merged as ControlJSON)
+      pushHistory()
+      const nextList = [...curList, ctl]
+      const nextAll = { ...sheetControlsRef.current, [sh.id]: nextList }
+      sheetControlsRef.current = nextAll
+      setSheetControls(nextAll)
+      return vbaControlDict(sh, ctl, nextList, g)
+    },
+    vbaUpdateControl: (sheetName: string, name: string, patch: any) => {
+      const sh = macroSheetsRef.current.find(x => x.name.toLowerCase() === String(sheetName).toLowerCase())
+      if (!sh) throw new Error('工作表不存在: ' + sheetName)
+      const g = geomForSheet(sh.id)
+      const curList = sheetControlsRef.current[sh.id] || []
+      const ctl = curList.find(c => c.name.toLowerCase() === String(name).toLowerCase())
+      if (!ctl) throw new Error('找不到控件: ' + name)
+      pushHistory()
+      const nextCtl: SheetControl = { ...ctl, from: { ...ctl.from } }
+      const p = patch || {}
+      if (p.name !== undefined && String(p.name).trim()) nextCtl.name = String(p.name).trim()
+      if (p.caption !== undefined) nextCtl.caption = String(p.caption)
+      if (p.onAction !== undefined) nextCtl.onAction = String(p.onAction)
+      if (p.linkedCell !== undefined) nextCtl.linkedCell = String(p.linkedCell)
+      if (p.listFillRange !== undefined) nextCtl.listFillRange = String(p.listFillRange)
+      if (p.listItems !== undefined) nextCtl.listItems = Array.isArray(p.listItems) ? p.listItems.map(String) : String(p.listItems).split(/\r?\n/).filter(Boolean)
+      if (p.groupName !== undefined) nextCtl.groupName = String(p.groupName)
+      if (p.visible !== undefined) nextCtl.visible = !!p.visible
+      if (p.min !== undefined) nextCtl.min = Number(p.min)
+      if (p.max !== undefined) nextCtl.max = Number(p.max)
+      if (p.step !== undefined) nextCtl.step = Math.max(1, Number(p.step) || 1)
+      if (p.fontSize !== undefined) nextCtl.fontSize = Number(p.fontSize) || 12
+      if (p.bold !== undefined) nextCtl.bold = !!p.bold
+      if (p.print !== undefined) nextCtl.print = !!p.print
+      if (p.w !== undefined) nextCtl.w = Math.max(8, Number(p.w) || nextCtl.w)
+      if (p.h !== undefined) nextCtl.h = Math.max(8, Number(p.h) || nextCtl.h)
+      if (p.x !== undefined || p.y !== undefined) {
+        const r = controlRect(ctl, g)
+        nextCtl.from = pointFromXY(g, p.x !== undefined ? Number(p.x) : r.x, p.y !== undefined ? Number(p.y) : r.y)
+      }
+      let linkedWrite: string | undefined
+      if (p.checked !== undefined) {
+        nextCtl.value = !!p.checked
+        linkedWrite = nextCtl.value ? 'TRUE' : 'FALSE'
+      }
+      let list = curList.slice()
+      if (p.selected !== undefined && nextCtl.type === 'optionbutton') {
+        if (p.selected) {
+          const group = optionGroupOf(nextCtl, list)
+          list = list.map(x => {
+            if (x.id === nextCtl.id) return nextCtl
+            if (x.type === 'optionbutton' && group.some(gc => gc.id === x.id)) return { ...x, value: false }
+            return x
+          })
+          nextCtl.value = true
+          const idx = group.findIndex(x => x.id === nextCtl.id) + 1
+          linkedWrite = String(idx)
+        } else {
+          nextCtl.value = false
+        }
+      }
+      if (p.listIndex !== undefined) {
+        const items = controlItemsFor(nextCtl, sh.id)
+        const li = Math.trunc(Number(p.listIndex))
+        if (li < 0 || li >= items.length) { nextCtl.value = -1; linkedWrite = '' }
+        else { nextCtl.value = li; linkedWrite = items[li] }
+      }
+      if (p.value !== undefined) {
+        if (nextCtl.type === 'spinbutton') {
+          nextCtl.value = Number(p.value) || 0
+          linkedWrite = String(nextCtl.value)
+        } else if (nextCtl.type === 'combobox' || nextCtl.type === 'listbox') {
+          const items = controlItemsFor(nextCtl, sh.id)
+          const i = items.indexOf(String(p.value))
+          if (i < 0) {
+            if (nextCtl.type === 'combobox' && String(p.value) !== '') { nextCtl.listItems = [...items, String(p.value)]; nextCtl.value = items.length; linkedWrite = String(p.value) }
+          } else { nextCtl.value = i; linkedWrite = items[i] }
+        }
+      }
+      list = list.map(x => x.id === nextCtl.id ? nextCtl : x)
+      const nextAll = { ...sheetControlsRef.current, [sh.id]: list }
+      sheetControlsRef.current = nextAll
+      setSheetControls(nextAll)
+      if (linkedWrite !== undefined) writeControlLinked(nextCtl, linkedWrite, sh.id)
+      return vbaControlDict(sh, nextCtl, list, g)
+    },
+    vbaDeleteControl: (sheetName: string, name: string) => {
+      const sh = macroSheetsRef.current.find(x => x.name.toLowerCase() === String(sheetName).toLowerCase())
+      if (!sh) return false
+      const curList = sheetControlsRef.current[sh.id] || []
+      const ctl = curList.find(c => c.name.toLowerCase() === String(name).toLowerCase())
+      if (!ctl) return false
+      pushHistory()
+      const nextList = curList.filter(x => x.id !== ctl.id)
+      const nextAll = { ...sheetControlsRef.current, [sh.id]: nextList }
+      sheetControlsRef.current = nextAll
+      setSheetControls(nextAll)
+      return true
+    },
+    vbaGetFilePath: () => filePath || '',
+    vbaSave: () => { onSave?.() },
+    vbaMsgBox: (text: string, title: string) => { onToast?.(title ? `${title}：${text}` : text) },
+    vbaStatus: () => {},
+    getCell: (ref: string) => { const { r, c } = macroA1(ref); return macroDataRef.current[`${r}-${c}`]?.value ?? '' },
+    getFormula: (ref: string) => { const { r, c } = macroA1(ref); return macroDataRef.current[`${r}-${c}`]?.formula || '' },
+    setCell: (ref: string, value: any) => {
+      const { r, c } = macroA1(ref)
+      const str = value == null ? '' : String(value)
+      macroPatch([{ r, c, patch: str.startsWith('=') ? { formula: str, value: '' } : { formula: '', value: str } }])
+    },
+    setFormula: (ref: string, formula: string) => {
+      const { r, c } = macroA1(ref)
+      const f = String(formula ?? '')
+      macroPatch([{ r, c, patch: { formula: f ? (f.startsWith('=') ? f : '=' + f) : '', value: '' } }])
+    },
+    getRange: (range: string) => {
+      const { r1, r2, c1, c2 } = macroRange(range)
+      const out: string[][] = []
+      for (let r = r1; r <= r2; r++) {
+        const row: string[] = []
+        for (let c = c1; c <= c2; c++) row.push(macroDataRef.current[`${r}-${c}`]?.value ?? '')
+        out.push(row)
+      }
+      return out
+    },
+    setRange: (range: string, values: any) => {
+      const { r1, c1 } = macroRange(range)
+      const rows: any[][] = Array.isArray(values) && Array.isArray(values[0]) ? values : [Array.isArray(values) ? values : [values]]
+      const updates: Array<{ r: number; c: number; patch: Partial<Cell> }> = []
+      rows.forEach((row, ri) => (Array.isArray(row) ? row : [row]).forEach((v, ci) => {
+        const str = v == null ? '' : String(v)
+        updates.push({ r: r1 + ri, c: c1 + ci, patch: str.startsWith('=') ? { formula: str, value: '' } : { formula: '', value: str } })
+      }))
+      macroPatch(updates)
+    },
+    setFormat: (ref: string, fmt: Record<string, any>) => {
+      const { r, c } = macroA1(ref)
+      const allow = ['bold', 'italic', 'underline', 'strike', 'bg', 'color', 'fontSize', 'fontFamily', 'align', 'valign', 'wrap']
+      const patch: any = {}
+      for (const k of allow) if (fmt && fmt[k] !== undefined) patch[k] = fmt[k]
+      macroPatch([{ r, c, patch }])
+    },
+    getSheets: () => sheets.map(s => s.name),
+    getActiveSheet: () => sheets.find(s => s.active)?.name || sheets[0]?.name || '',
+    activateSheet: (name: string) => {
+      const sheet = sheets.find(x => x.name === name || String(x.id) === String(name))
+      if (!sheet) throw new Error('工作表不存在: ' + name)
+      switchSheet(sheet.id)
+    },
+    addSheet: () => { addSheet() },
+    getActiveCell: () => colName(active.c) + (active.r + 1),
+    selectCell: (ref: string) => { const { r, c } = macroA1(ref); selectCell(r, c) },
+    getLastRow: () => {
+      let max = 0
+      for (const k of Object.keys(macroDataRef.current)) {
+        const cell = macroDataRef.current[k]
+        if (!cell || !(cell.value || cell.formula)) continue
+        const r = parseInt(k.split('-')[0], 10) || 0
+        if (r + 1 > max) max = r + 1
+      }
+      return max
+    },
+    getLastColumn: () => {
+      let max = 0
+      for (const k of Object.keys(macroDataRef.current)) {
+        const cell = macroDataRef.current[k]
+        if (!cell || !(cell.value || cell.formula)) continue
+        const c = parseInt(k.split('-')[1], 10) || 0
+        if (c + 1 > max) max = c + 1
+      }
+      return max
+    },
+  }
+  useEffect(() => {
+    registerMacroHost('spreadsheet', () => macroApiRef.current)
+    return () => registerMacroHost('spreadsheet', null)
+  }, [])
   const setCell = (r: number, c: number, value: string) => {
     pushHistory()
     setData(d => {
@@ -2012,15 +2472,17 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   // 在用户编辑动作前调用：记录当前数据快照
   // round60：图片撤销栈与单元格撤销栈并行推进（pushHistory 同时压两边；图片对象
   // 不可变，浅拷贝数组即可，不深拷贝 base64）
-  const picPastRef = useRef<{ pics: Record<number, SheetPicture[]>; charts: Record<number, ChartSpec[]> }[]>([])
-  const picFutureRef = useRef<{ pics: Record<number, SheetPicture[]>; charts: Record<number, ChartSpec[]> }[]>([])
+  const picPastRef = useRef<{ pics: Record<number, SheetPicture[]>; charts: Record<number, ChartSpec[]>; controls?: Record<number, SheetControl[]> }[]>([])
+  const picFutureRef = useRef<{ pics: Record<number, SheetPicture[]>; charts: Record<number, ChartSpec[]>; controls?: Record<number, SheetControl[]> }[]>([])
   // 状态镜像（ref）：快照从 ref 读，避免任何 stale closure 拿到旧状态
   const sheetImagesRef = useRef(sheetImages); sheetImagesRef.current = sheetImages
   const sheetChartsRef = useRef(sheetCharts); sheetChartsRef.current = sheetCharts
+  const sheetControlsRef = useRef(sheetControls); sheetControlsRef.current = sheetControls
   const dataRef = useRef(data); dataRef.current = data
   const picSnapshot = () => ({
     pics: Object.fromEntries(Object.entries(sheetImagesRef.current).map(([k, v]) => [Number(k), [...v]])) as Record<number, SheetPicture[]>,
     charts: Object.fromEntries(Object.entries(sheetChartsRef.current).map(([k, v]) => [Number(k), [...v]])) as Record<number, ChartSpec[]>,
+    controls: Object.fromEntries(Object.entries(sheetControlsRef.current).map(([k, v]) => [Number(k), v.map(c => ({ ...c, from: { ...c.from } }))])) as Record<number, SheetControl[]>,
   })
   const pushHistory = () => {
     const np = [...pastRef.current, JSON.parse(JSON.stringify(dataRef.current))]
@@ -2047,6 +2509,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
       const snap = picPastRef.current.pop()!
       setSheetImages(snap.pics)
       setSheetCharts(snap.charts)
+      if (snap.controls) setSheetControls(snap.controls)
     }
   }
   const redo = () => {
@@ -2063,6 +2526,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
       const snap = picFutureRef.current.pop()!
       setSheetImages(snap.pics)
       setSheetCharts(snap.charts)
+      if (snap.controls) setSheetControls(snap.controls)
     }
   }
   // 清除选区内容（保留格式）：Delete / Backspace 快捷键；作用于全部选中区域
@@ -2187,6 +2651,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     setSelPics(ids)
     setFocusPic(focusId ?? ids[ids.length - 1] ?? null)
     if (!ids.length) setCropPic(null)
+    if (ids.length) setSelCtl(null)
     // 语境选项卡：图表 →「图表设计」，图片 →「图片格式」（对齐 Excel）
     const focusChart = (focusId ?? ids[ids.length - 1] ?? '').startsWith('c')
     const wantTab: RibbonTab | null = ids.length ? (focusChart ? 'chart' : 'picture') : null
@@ -2215,6 +2680,269 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     selectPics([])
   }
   const removePics = removeObjects
+
+  // ================= round69：工作表窗体控件（按钮/复选框/选项按钮/组合框/列表框/微调项/标签）=================
+  const curControls = sheetControls[activeId] || []
+  const updateControls = (fn: (list: SheetControl[]) => SheetControl[]) => {
+    const curAll = sheetControlsRef.current
+    const cur = curAll[activeId] || []
+    const out = fn(cur)
+    if (out === cur) return
+    const nextAll = { ...curAll, [activeId]: out }
+    sheetControlsRef.current = nextAll
+    setSheetControls(m => ({ ...m, [activeId]: out }))
+  }
+  const geomForSheet = (sheetId: number): PicGeometry => {
+    const cw = colWidthsRef.current[sheetId] || {}
+    const rh = rowHeightsRef.current[sheetId] || {}
+    return {
+      colLeft: (c: number) => { let x = 0; for (let i = 0; i < c; i++) x += cw[i] || 80; return x },
+      rowTop: (r: number) => { let y = 0; for (let i = 0; i < r; i++) y += rh[i] || 28; return y },
+      colW: (c: number) => cw[c] || 80,
+      rowH: (r: number) => rh[r] || 28,
+    }
+  }
+  const findSheetByName = (name?: string) => {
+    if (!name) return macroSheetsRef.current.find(s => s.id === activeId) || macroSheetsRef.current.find(s => s.active)
+    return macroSheetsRef.current.find(s => s.name.toLowerCase() === String(name).toLowerCase())
+  }
+  const readSheetCell = (sh: { id: number } | undefined, r: number, c: number): string => {
+    if (!sh) return ''
+    const key = `${r}-${c}`
+    if (sh.id === activeId) return macroDataRef.current[key]?.value ?? ''
+    return macroSheetDataRef.current[sh.id]?.[key]?.value ?? ''
+  }
+  const controlLinkedRaw = (ctl: SheetControl, sheetId?: number): string | null => {
+    const act = sheetId !== undefined ? macroSheetsRef.current.find(s => s.id === sheetId) : findSheetByName()
+    const ref = parseRefCell(ctl.linkedCell || '', act?.name)
+    if (!ref) return null
+    const sh = ref.sheet ? findSheetByName(ref.sheet) : act
+    if (!sh) return null
+    return readSheetCell(sh, ref.r, ref.c)
+  }
+  const controlItemsFor = (ctl: SheetControl, sheetId?: number): string[] => {
+    const act = sheetId !== undefined ? macroSheetsRef.current.find(s => s.id === sheetId) : findSheetByName()
+    if (ctl.listFillRange && ctl.listFillRange.trim()) {
+      const rg = parseRefRange(ctl.listFillRange.trim(), act?.name)
+      if (rg) {
+        const sh = rg.sheet ? findSheetByName(rg.sheet) : act
+        if (sh) {
+          const out: string[] = []
+          for (let r = rg.r1; r <= rg.r2 && out.length < 500; r++) {
+            for (let c = rg.c1; c <= rg.c2 && out.length < 500; c++) {
+              const v = String(readSheetCell(sh, r, c)).trim()
+              if (v !== '') out.push(v)
+            }
+          }
+          if (out.length) return out
+        }
+      }
+    }
+    return ctl.listItems || []
+  }
+  const optionGroupOf = (ctl: SheetControl, all: SheetControl[]): SheetControl[] => {
+    const g = (ctl.groupName || '').trim().toLowerCase()
+    return all.filter(x => x.type === 'optionbutton' && (x.groupName || '').trim().toLowerCase() === g)
+  }
+  const controlStateFor = (ctl: SheetControl, all: SheetControl[], sheetId?: number): ControlView => {
+    const items = controlItemsFor(ctl, sheetId)
+    const linked = controlLinkedRaw(ctl, sheetId)
+    const hasLinked = linked !== null && linked !== ''
+    if (ctl.type === 'checkbox' || ctl.type === 'togglebutton') {
+      const checked = hasLinked ? cellValueTruthy(linked!) : !!ctl.value
+      return { checked, selected: false, listIndex: -1, num: 0, text: '' }
+    }
+    if (ctl.type === 'optionbutton') {
+      let selected = !!ctl.value
+      if (hasLinked) {
+        const lv = linked!.trim()
+        if (/^-?\d+(\.\d+)?$/.test(lv)) {
+          const group = optionGroupOf(ctl, all)
+          const idx = group.findIndex(x => x.id === ctl.id) + 1
+          selected = idx > 0 && Number(lv) === idx
+        } else {
+          selected = cellValueTruthy(lv)
+        }
+      }
+      return { checked: selected, selected, listIndex: -1, num: 0, text: '' }
+    }
+    if (ctl.type === 'combobox' || ctl.type === 'listbox') {
+      let idx = -1
+      if (hasLinked) idx = items.findIndex(it => it === linked)
+      if (idx < 0 && typeof ctl.value === 'number' && ctl.value >= 0 && ctl.value < items.length) idx = ctl.value
+      const text = idx >= 0 ? items[idx] : (hasLinked ? linked! : '')
+      return { checked: false, selected: false, listIndex: idx, num: 0, text }
+    }
+    if (ctl.type === 'spinbutton') {
+      let num = typeof ctl.value === 'number' ? ctl.value : 0
+      if (hasLinked && linked !== null && linked.trim() !== '' && !isNaN(Number(linked))) num = Number(linked)
+      const min = typeof ctl.min === 'number' ? ctl.min : 0
+      const max = typeof ctl.max === 'number' ? ctl.max : 100
+      if (num < min) num = min
+      if (num > max) num = max
+      return { checked: false, selected: false, listIndex: -1, num, text: '' }
+    }
+    return { checked: false, selected: false, listIndex: -1, num: 0, text: '' }
+  }
+  const writeCellNoHistory = (sheetName: string, r: number, c: number, patch: Partial<Cell>) => {
+    const sh = macroSheetsRef.current.find(x => x.name.toLowerCase() === String(sheetName).toLowerCase())
+    if (!sh) return
+    const key = `${r}-${c}`
+    if (sh.id === activeId) {
+      const next = { ...macroDataRef.current, [key]: { ...(macroDataRef.current[key] || { value: '' }), ...patch } }
+      macroDataRef.current = next
+      setData(next)
+    } else {
+      const cur = macroSheetDataRef.current[sh.id] || {}
+      const next = { ...cur, [key]: { ...(cur[key] || { value: '' }), ...patch } }
+      macroSheetDataRef.current = { ...macroSheetDataRef.current, [sh.id]: next }
+      setSheetData(sd => ({ ...sd, [sh.id]: next }))
+    }
+  }
+  const writeControlLinked = (ctl: SheetControl, value: string, sheetId?: number) => {
+    const act = sheetId !== undefined ? macroSheetsRef.current.find(s => s.id === sheetId) : findSheetByName()
+    const ref = parseRefCell(ctl.linkedCell || '', act?.name)
+    if (!ref) return
+    const sh = ref.sheet ? findSheetByName(ref.sheet) : act
+    if (!sh) return
+    writeCellNoHistory(sh.name, ref.r, ref.c, { formula: '', value })
+  }
+  const patchControls = (patchById: Record<string, Partial<SheetControl>>) => {
+    updateControls(list => list.map(x => patchById[x.id] ? { ...x, ...patchById[x.id] } : x))
+  }
+  const runControlMacro = async (ctl: SheetControl) => {
+    const cleanName = String(ctl.name || '').replace(/\s+/g, '')
+    const candidates: string[] = []
+    if (ctl.onAction) {
+      let a = String(ctl.onAction).trim().replace(/^'|'$/g, '')
+      const bang = a.lastIndexOf('!')
+      if (bang >= 0) a = a.slice(bang + 1).replace(/^'|'$/g, '')
+      if (a) candidates.push(a)
+    }
+    candidates.push(`${ctl.name}_Click`, `${cleanName}_Click`)
+    for (const cand of candidates) {
+      if (!cand) continue
+      for (const m of (wbMacros || [])) {
+        if ((m.lang || 'js') !== 'vba') continue
+        const code = String(m.code || '')
+        const esc = cand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const rx = new RegExp(`(^|\\n)\\s*(?:Public\\s+|Private\\s+)?(?:Sub|Function)\\s+${esc}\\b`, 'i')
+        if (rx.test(code)) {
+          const res = await runMacro('spreadsheet', code, { lang: 'vba', entry: cand })
+          if (!res.ok && res.logs.length) onToast?.(res.logs.join('\n'))
+          return
+        }
+      }
+    }
+    if (ctl.onAction) onToast?.(`找不到宏：${ctl.onAction}`)
+  }
+  const handleControlAction = (ctl: SheetControl, req: ControlActionReq) => {
+    if (req.kind === 'button') { void runControlMacro(ctl); return }
+    const list = sheetControlsRef.current[activeId] || []
+    const st = controlStateFor(ctl, list)
+    pushHistory()
+    if (req.kind === 'toggle') {
+      const nextChecked = !st.checked
+      patchControls({ [ctl.id]: { value: nextChecked } })
+      writeControlLinked(ctl, nextChecked ? 'TRUE' : 'FALSE')
+      void runControlMacro(ctl)
+      return
+    }
+    if (req.kind === 'option') {
+      const group = optionGroupOf(ctl, list)
+      const updates: Record<string, Partial<SheetControl>> = {}
+      for (const g of group) updates[g.id] = { value: g.id === ctl.id }
+      patchControls(updates)
+      if (ctl.linkedCell) {
+        const idx = group.findIndex(x => x.id === ctl.id) + 1
+        writeControlLinked(ctl, String(idx))
+      }
+      void runControlMacro(ctl)
+      return
+    }
+    if (req.kind === 'list' && typeof req.index === 'number') {
+      const items = controlItemsFor(ctl)
+      const idx = req.index
+      if (idx < 0 || idx >= items.length) return
+      patchControls({ [ctl.id]: { value: idx } })
+      writeControlLinked(ctl, items[idx])
+      void runControlMacro(ctl)
+      return
+    }
+    if (req.kind === 'spin') {
+      const step = Math.max(1, typeof ctl.step === 'number' ? ctl.step : 1)
+      const min = typeof ctl.min === 'number' ? ctl.min : 0
+      const max = typeof ctl.max === 'number' ? ctl.max : 100
+      let num = st.num + (req.dir || 0) * step
+      if (num < min) num = min
+      if (num > max) num = max
+      patchControls({ [ctl.id]: { value: num } })
+      writeControlLinked(ctl, String(num))
+      void runControlMacro(ctl)
+      return
+    }
+  }
+  const addControl = (type: ControlType) => {
+    const list = sheetControlsRef.current[activeId] || []
+    const ctl = makeControl(type, list, picGeom, active.c, active.r)
+    pushHistory()
+    updateControls(l => [...l, ctl])
+    setSelPics([])
+    setSelCtl(ctl.id)
+    ensureGrid(active.r + Math.ceil(ctl.h / 28) + 1, active.c + Math.ceil(ctl.w / 80) + 1, true)
+    focusGrid()
+  }
+  const removeControl = (id: string) => {
+    if (!id) return
+    pushHistory()
+    updateControls(l => l.filter(x => x.id !== id))
+    setSelCtl(prev => (prev === id ? null : prev))
+    setCtlDialog(prev => (prev === id ? null : prev))
+  }
+  const setControlRectById = (id: string, rect: { x: number; y: number; w: number; h: number }) => {
+    updateControls(list => list.map(c => (c.id === id ? setControlRect(c, picGeom, rect) : c)))
+  }
+  const nudgeControl = (dx: number, dy: number) => {
+    if (!selCtl) return
+    pushHistory()
+    updateControls(list => list.map(c => {
+      if (c.id !== selCtl) return c
+      const r = controlRect(c, picGeom)
+      return setControlRect(c, picGeom, { ...r, x: r.x + dx, y: r.y + dy })
+    }))
+  }
+  const patchControlProps = (id: string, patch: Partial<ControlJSON>) => {
+    pushHistory()
+    updateControls(list => list.map(c => {
+      if (c.id !== id) return c
+      const merged: any = { ...ctlToJSON(c), ...patch, id: c.id }
+      if (patch.name !== undefined) merged.name = String(patch.name).trim() || c.name
+      return ctlFromJSON(merged as ControlJSON)
+    }))
+  }
+  const openControlMenu = (x: number, y: number, id: string) => {
+    setMenu({ x, y, r: 0, c: 0, kind: 'control', picId: id })
+  }
+  const vbaControlDict = (sh: { id: number; name: string }, ctl: SheetControl, all: SheetControl[], g: PicGeometry) => {
+    const r = controlRect(ctl, g)
+    const st = controlStateFor(ctl, all, sh.id)
+    const items = controlItemsFor(ctl, sh.id)
+    return {
+      name: ctl.name, type: ctl.type, caption: ctl.caption || '', onAction: ctl.onAction || '',
+      linkedCell: ctl.linkedCell || '', listItems: items, listFillRange: ctl.listFillRange || '',
+      groupName: ctl.groupName || '', min: ctl.min ?? 0, max: ctl.max ?? 100, step: ctl.step ?? 1,
+      visible: ctl.visible !== false, x: r.x, y: r.y, w: r.w, h: r.h,
+      checked: st.checked, selected: st.selected, listIndex: st.listIndex, value: st.num, text: st.text,
+      itemCount: items.length, fontSize: ctl.fontSize || 12, bold: !!ctl.bold,
+    }
+  }
+  const vbaGetControlsList = (sheetName: string) => {
+    const sh = macroSheetsRef.current.find(x => x.name.toLowerCase() === String(sheetName).toLowerCase())
+    if (!sh) return []
+    const list = sheetControlsRef.current[sh.id] || []
+    const g = geomForSheet(sh.id)
+    return list.map(c => vbaControlDict(sh, c, list, g))
+  }
   const addPicFromDataURL = (src: string, base64: string, ext: string, natW: number, natH: number, svgSrc?: string) => {
     const b64 = base64 || src.split(',')[1] || ''
     if (!b64) return
@@ -3368,6 +4096,13 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     })
     setShowValidPanel(false)
   }
+  // 选择数据验证下拉选项：写入单元格并关闭下拉（对齐 Excel 选择即提交）
+  const chooseValidValue = (r: number, c: number, val: string) => {
+    setEditCell(null)
+    setCellFmt(r, c, { formula: '', value: val })
+    setValidDrop(null)
+    setTimeout(() => focusGrid(), 0)
+  }
 
   // === 行分组：把选中的行折叠/展开（左侧行号带 -/+ 切换） ===
   const groupRows = () => {
@@ -3445,14 +4180,15 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
     setColWidths(m => { const nm = { ...m }; delete nm[id]; return nm })
     setRowHeights(m => { const nm = { ...m }; delete nm[id]; return nm })
     setSheetImages(m => { const nm = { ...m }; delete nm[id]; return nm })
+    setSheetControls(m => { const nm = { ...m }; delete nm[id]; return nm })
     setSheetFreeze(m => { const nm = { ...m }; delete nm[id]; return nm })
     if (id === activeId) {
       const next = remaining[0]
       setData(sheetData[next.id] || {})
       setFreezeAt(parseFreeze(sheetFreeze[next.id]))
     }
+    setSelPics([]); setFocusPic(null); setCropPic(null); setSelCtl(null); setCtlDialog(null)
     setPast([]); setFuture([]); picPastRef.current = []; picFutureRef.current = []
-    setSelPics([]); setFocusPic(null); setCropPic(null)
   }
   const activeSheet = sheets.find(s => s.active) || sheets[0]
 
@@ -3857,6 +4593,20 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
               )}
             </div>
           </RibbonGroup>
+          <RibbonGroup label={tf('sheet.formControls', '窗体控件')}>
+            {([
+              ['button', '⬜', '按钮', '插入按钮（可指定宏）'],
+              ['checkbox', '☑', '复选框', '插入复选框（可链接单元格）'],
+              ['optionbutton', '◉', '选项按钮', '插入选项按钮（同组互斥）'],
+              ['combobox', '▾', '组合框', '插入下拉组合框'],
+              ['listbox', '▤', '列表框', '插入列表框'],
+              ['spinbutton', '⇅', '微调项', '插入数值微调按钮'],
+              ['togglebutton', '⏺', '切换按钮', '插入切换按钮'],
+              ['label', 'A', '标签', '插入文本标签'],
+            ] as [ControlType, string, string, string][]).map(([tp, ic, lb, ti]) => (
+              <RibbonButton key={tp} icon={ic} label={tf('sheet.ctl_' + tp, lb)} title={tf('sheet.ctl_' + tp + 'Title', ti)} onClick={() => addControl(tp)} data-testid={`insert-control-${tp}`} />
+            ))}
+          </RibbonGroup>
           <RibbonGroup label={t('sheet.shapes')}>
             <div className="relative">
               <RibbonButton icon="▭" label={t('sheet.shapes')} onClick={() => openPanel('shape')} />
@@ -4025,6 +4775,9 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
             <RibbonButton icon="📐" label={t('sheet.gridlines')} onClick={() => setShowGrid(!showGrid)} active={showGrid} title={t('sheet.gridlinesTitle')} />
             <RibbonButton icon="🔤" label={t('sheet.headings')} onClick={() => setShowHeadings(!showHeadings)} active={showHeadings} title={t('sheet.headingsTitle')} />
             <RibbonButton icon="📊" label={t('sheet.formulaBar')} onClick={() => setShowFormulaBar(!showFormulaBar)} active={showFormulaBar} title={t('sheet.formulaBarTitle')} />
+          </RibbonGroup>
+          <RibbonGroup label={tf('sheet.macroGroup', '宏')}>
+            <RibbonButton icon="⚙️" label={tf('sheet.macro', '宏')} onClick={() => setMacroOpen(true)} title={tf('sheet.macroTitle', '编辑并运行 JS 宏（自动化重复操作）')} />
           </RibbonGroup>
           {/* MS Office 风格工作簿视图 */}
           <RibbonGroup label={t('sheet.workbookViews')}>
@@ -4568,7 +5321,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                         if (e.shiftKey) { e.preventDefault(); extendTo(r, c); focusGrid(); return }
                         // 阻止浏览器原生文本选择（MS Excel 框选时不会选中文字）；焦点显式回到网格
                         e.preventDefault()
-                        selectCell(r, c); if (selPics.length) selectPics([]); setDragging(true); focusGrid()
+                        selectCell(r, c); if (selPics.length) selectPics([]); if (selCtl) setSelCtl(null); setDragging(true); focusGrid()
                         clickEditRef.current = { r, c } // 纯单击（无拖拽）时 mouseup 进入编辑
                       }}
                       onMouseEnter={() => {
@@ -4602,19 +5355,41 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                         const v = cell.value
                         const decoration = [cell.under ? 'underline' : '', cell.strike ? 'line-through' : ''].filter(Boolean).join(' ')
                         const common = { color: cell.color || '#1f2937', fontWeight: cell.bold ? 700 : 400, fontStyle: cell.italic ? 'italic' as const : undefined, textAlign: cell.align || (mergeRange ? 'center' : 'left'), textDecoration: decoration || undefined, fontSize: cell.fontSize ? `${cell.fontSize}px` : undefined, fontFamily: cell.fontFamily || undefined }
+                        const validOpts = cell.valid ? cell.valid.split(',').map(x => x.trim()).filter(Boolean) : []
+                        const dropOpen = !!validDrop && validDrop.r === r && validDrop.c === c && !!cell.valid
+                        const dropPopup = dropOpen ? (
+                          <div data-testid="valid-dropdown" onMouseDown={e => e.stopPropagation()}
+                            style={{ position: 'absolute', top: '100%', left: -1, minWidth: 'max(100%, 96px)', maxHeight: 200, overflowY: 'auto', background: '#fff', border: '1px solid #7a7a7a', boxShadow: '0 4px 12px rgba(0,0,0,.25)', zIndex: 80 }}>
+                            {validOpts.map(o => {
+                              const curVal = (editCell && editCell.r === r && editCell.c === c ? editCell.buf : String(cell.value ?? '')).trim()
+                              const isCur = curVal === o
+                              return (
+                                <div key={o} data-valid-option={o}
+                                  onMouseDown={e => { e.preventDefault(); e.stopPropagation(); chooseValidValue(r, c, o) }}
+                                  style={{ padding: '3px 8px', fontSize: 12, lineHeight: '18px', whiteSpace: 'nowrap', cursor: 'pointer', background: isCur ? '#0078d7' : 'transparent', color: isCur ? '#fff' : '#111' }}>{o}</div>
+                              )
+                            })}
+                            {!validOpts.length && <div style={{ padding: '4px 8px', fontSize: 11, color: '#888' }}>（无选项）</div>}
+                          </div>
+                        ) : null
                         // === 编辑态：仅正在编辑的单元格渲染输入控件（Excel 模型）===
                         if (isEditing && editCell) {
                           if (cell.wrap) {
-                            return <textarea ref={editInputRef as any} value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, true)} rows={1} className="w-full px-2 outline-none bg-transparent resize-none select-text" style={{ ...common as any, height: rowH(r), minHeight: rowH(r), lineHeight: `${rowH(r)}px`, whiteSpace: 'pre-wrap', overflow: 'hidden' }} />
+                            return <><textarea ref={editInputRef as any} value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, true)} rows={1} className="w-full px-2 outline-none bg-transparent resize-none select-text" style={{ ...common as any, height: rowH(r), minHeight: rowH(r), lineHeight: `${rowH(r)}px`, whiteSpace: 'pre-wrap', overflow: 'hidden' }} />{dropPopup}</>
                           }
                           if (cell.valid) {
-                            const opts = cell.valid.split(',').map(x => x.trim()).filter(Boolean)
-                            return <select ref={editInputRef as any} value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full h-7 px-1 outline-none bg-transparent select-text" style={common as any}>
-                              {!opts.includes(editCell.buf) && <option value={editCell.buf}>{editCell.buf || ' '}</option>}
-                              {opts.map(o => <option key={o} value={o}>{o}</option>)}
-                            </select>
+                            return (
+                              <div className="relative w-full" style={{ height: rowH(r) }}>
+                                <input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full h-full pl-2 pr-5 outline-none bg-transparent select-text" style={{ ...(common as any), lineHeight: `${rowH(r)}px` }} />
+                                <button type="button" data-testid="valid-edit-arrow" title={tf('sheet.validOpen', '显示选项')}
+                                  onMouseDown={e => { e.preventDefault(); e.stopPropagation(); setValidDrop(prev => prev && prev.r === r && prev.c === c ? null : { r, c }) }}
+                                  className="absolute right-0 top-0 h-full w-4 flex items-center justify-center text-[9px] cursor-pointer"
+                                  style={{ color: 'var(--color-text-muted)', background: 'transparent', border: 'none' }}>▾</button>
+                                {dropPopup}
+                              </div>
+                            )
                           }
-                          return <input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full px-2 outline-none bg-transparent select-text" style={{ ...common as any, height: rowH(r), minHeight: rowH(r), lineHeight: `${rowH(r)}px` }} />
+                          return <><input ref={editInputRef as any} type="text" value={editCell.buf} onChange={e => setEditCell({ ...editCell, buf: e.target.value })} onKeyDown={e => onEditKeyDown(e, false)} className="w-full px-2 outline-none bg-transparent select-text" style={{ ...common as any, height: rowH(r), minHeight: rowH(r), lineHeight: `${rowH(r)}px` }} />{dropPopup}</>
                         }
                         // === 显示态：纯 span 展示（不抢占键盘焦点，方向键/回车/输入由网格统一处理）===
                         const display = fmtDisplay(cell)
@@ -4624,9 +5399,10 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                             {sel && !isActive && <div aria-hidden className="absolute inset-0 pointer-events-none" style={{ background: 'rgba(59,130,246,0.12)' }} />}
                             <span className="block w-full px-2 outline-none bg-transparent" style={{ ...common as any, lineHeight: `${rowH(r)}px`, minHeight: rowH(r), whiteSpace: cell.wrap ? 'pre-wrap' : 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{display}</span>
                             {isActive && cell.valid && (
-                              <span title={tf('sheet.editCell', '双击或输入编辑')} onMouseDown={e => { e.preventDefault(); e.stopPropagation(); startEdit(r, c) }}
+                              <button type="button" data-testid="valid-arrow" title={tf('sheet.validOpen', '显示选项')}
+                                onMouseDown={e => { e.preventDefault(); e.stopPropagation(); setValidDrop(prev => prev && prev.r === r && prev.c === c ? null : { r, c }) }}
                                 className="absolute right-0 top-0 h-full w-4 flex items-center justify-center text-[9px] cursor-pointer"
-                                style={{ color: 'var(--color-text-muted)' }}>▾</span>
+                                style={{ color: 'var(--color-text-muted)', background: 'transparent', border: 'none' }}>▾</button>
                             )}
                             {/* round23: 填充柄（MS Excel 右下角方块）。
                                 ★ round59：柄挂【选区右下角】而不是活动格 —— MS Excel 里
@@ -4648,6 +5424,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
                                 style={{ background: 'var(--color-primary)', border: '1px solid #fff', borderRadius: 1 }}
                               />
                             )}
+                            {dropPopup}
                           </>
                         )
                       })()}
@@ -4684,6 +5461,21 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
               setRibbonTab('chart')
             }}
           />
+          <ControlLayer
+            controls={curControls}
+            sel={selCtl}
+            geom={picGeom}
+            zoom={zoom}
+            itemsOf={(c) => controlItemsFor(c)}
+            stateOf={(c, all) => controlStateFor(c, all)}
+            onSelect={(id) => { setSelCtl(id); focusGrid() }}
+            onActivate={focusGrid}
+            onBeginEdit={picBeginEdit}
+            onRect={setControlRectById}
+            onAction={handleControlAction}
+            onMenu={openControlMenu}
+            onOpenFormat={(id) => setCtlDialog(id)}
+          />
         </div>
         </div>
       </div>
@@ -4708,6 +5500,23 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
           onClose={() => setIconLibOpen(false)}
         />
       )}
+
+      {macroOpen && <MacroDialog kind="spreadsheet" fileMacros={wbMacros} onFileMacrosChange={(l) => { setWbMacros(l); onMacrosChange?.(l) }} onClose={() => setMacroOpen(false)} />}
+      {ctlDialog && (() => {
+        const ctl = curControls.find(c => c.id === ctlDialog)
+        if (!ctl) return null
+        const macroNames: string[] = []
+        for (const m of wbMacros || []) {
+          if ((m.lang || 'js') !== 'vba') continue
+          const rx = /\b(?:Sub|Function)\s+([A-Za-z_][A-Za-z0-9_]*)/gi
+          let mm: RegExpExecArray | null
+          while ((mm = rx.exec(String(m.code || '')))) macroNames.push(mm[1])
+        }
+        return (
+          <ControlDialog control={ctl} macroNames={macroNames} onClose={() => setCtlDialog(null)}
+            onApply={(patch) => patchControlProps(ctl.id, patch)} />
+        )
+      })()}
 
       {/* 多级排序对话框（MS Excel 风格） */}
       {sortDialog && (
@@ -4780,6 +5589,21 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
         const sep = <div key={'sep' + Math.random()} className="my-1 h-px" style={{ background: 'var(--color-border)' }} />
         // round53（问题1）：列标头 / 行标头右键菜单（对齐 MS Excel 标头菜单：
         // 剪切/复制 + 插入/删除 + 清除内容 + 列宽/行高；选区即右键时选中的整列/整行）
+        // round69：窗体控件右键菜单（对齐 Excel 控件右键：设置控件格式 / 删除）
+        if (kind === 'control') {
+          const ctl = curControls.find(c => c.id === menu.picId)
+          if (!ctl) return null
+          return (
+            <div className="fixed z-[100] py-1 rounded-lg shadow-xl border" style={{ left: menu.x, top: menu.y, background: 'var(--color-surface)', borderColor: 'var(--color-border)' }} onContextMenu={e => e.preventDefault()} onMouseDown={e => e.stopPropagation()}>
+              {ctxItem(tf('sheet.ctlFormat', '设置控件格式…'), '⚙', () => { setCtlDialog(ctl.id) })}
+              {ctxItem(tf('sheet.ctlDelete', '删除控件'), '🗑', () => { removeControl(ctl.id) })}
+              {sep}
+              <div className="px-3 py-1 text-[10px]" style={{ color: 'var(--color-text-muted)' }}>
+                {ctl.name} · {controlTypeName(ctl.type)}{ctl.onAction ? ` · 宏 ${ctl.onAction}` : ''}
+              </div>
+            </div>
+          )
+        }
         // round61：图表右键菜单（对齐 Excel 图表右键）
         if (kind === 'chart') {
           const chartId = menu.picId || ''
