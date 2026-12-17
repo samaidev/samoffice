@@ -908,7 +908,8 @@ export const schema = new Schema({
     // === 字体排版 ===
     fontSize: {
       attrs: { size: { validate: 'string' } },
-      toDOM: (mark) => ['span', { style: `font-size: ${mark.attrs.size}` }, 0],
+      // line-height: 1.15 keeps caret height close to the font size (Word-like).
+      toDOM: (mark) => ['span', { style: `font-size: ${mark.attrs.size}; line-height: 1.15` }, 0],
       parseDOM: [{ tag: 'span[style]', getAttrs: (d: HTMLElement) => d.style.fontSize ? { size: d.style.fontSize } : false }]
     },
     // 字符间距（字间距）：与字号一样是字符级标记，作用于选区/后续输入

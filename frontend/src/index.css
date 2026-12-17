@@ -287,7 +287,7 @@ body {
   min-height: 500px;
   padding: 0 !important;
   font-size: 15px;
-  line-height: 1.8;
+  line-height: 1.15;
   color: var(--color-text);
   /* 文档默认字体：拉丁文用清爽无衬线，中文回退到系统“宋体”（Word 正文默认），
      优先用西文字体占位避免中文被无衬线（微软雅黑）抢走，从而让宋体真正生效 */

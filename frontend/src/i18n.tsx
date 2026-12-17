@@ -912,6 +912,8 @@ const dict: Record<string, { en: string; zh: string }> = {
   'sheet.formatCells': { en: 'Format Cells', zh: '设置单元格格式' },
   'sheet.formatCellsTitle': { en: 'Format cells: number/currency/percent/date, decimals & thousands separator', zh: '设置单元格数字格式（数值/货币/百分比/日期，含小数位与千位分隔符）' },
   'sheet.fmtDialogTitle': { en: 'Format Cells', zh: '设置单元格格式' },
+  'sheet.fmtAlignment': { en: 'Alignment', zh: '对齐' },
+  'sheet.fmtWrapText': { en: 'Wrap text', zh: '自动换行' },
   'sheet.fmtNumber': { en: 'Number', zh: '数值' },
   'sheet.fmtText': { en: 'Text', zh: '文本' },
   'sheet.fmtDecimals': { en: 'Decimal places', zh: '小数位数' },

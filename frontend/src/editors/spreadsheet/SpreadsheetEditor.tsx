@@ -375,13 +375,16 @@ function applyNumFmt(v: string, token?: string): string {
 }
 
 // === 设置单元格格式对话框（对齐 MS Excel「数字」选项卡）===
-function FormatCellsDialog({ sample, initToken, labels, onClose, onApply }: {
+// round70：新增「对齐」分组 + 自动换行复选框（读写 cell.wrap；作用于整个选区）
+function FormatCellsDialog({ sample, initToken, initWrap, labels, onClose, onApply }: {
   sample: string
   initToken?: string
+  initWrap?: boolean
   labels: Record<string, string>
   onClose: () => void
-  onApply: (token?: string) => void
+  onApply: (token?: string, wrap?: boolean) => void
 }) {
+  const [wrap, setWrap] = useState<boolean>(() => !!initWrap)
   // category: general / number / currency / percent / date / text
   const [cat, setCat] = useState<string>(() => {
     if (!initToken) return 'general'
@@ -487,10 +490,17 @@ function FormatCellsDialog({ sample, initToken, labels, onClose, onApply }: {
               <span style={{ color: 'var(--color-text-muted)' }}>{labels.sample}：</span>
               <span className="font-mono">{preview}</span>
             </div>
+            <div className="flex items-center gap-3 text-xs mt-2 pt-2 border-t" style={{ borderColor: 'var(--color-border)', color: 'var(--color-text)' }}>
+              <span className="font-semibold" style={{ color: 'var(--color-text-muted)' }}>{labels.alignment}</span>
+              <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                <input type="checkbox" data-testid="fmt-wrap-checkbox" checked={wrap} onChange={e => setWrap(e.target.checked)} />
+                {labels.wrapText}
+              </label>
+            </div>
           </div>
         </div>
         <div className="flex justify-end gap-2 mt-4">
-          <button className="btn btn-primary btn-sm" onClick={() => onApply(tokenFor())}>{labels.ok}</button>
+          <button className="btn btn-primary btn-sm" onClick={() => onApply(tokenFor(), wrap)}>{labels.ok}</button>
           <button className="btn btn-sm" style={{ background: 'var(--color-bg-alt)', color: 'var(--color-text)' }} onClick={onClose}>{labels.cancel}</button>
         </div>
       </div>
@@ -1261,7 +1271,8 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
   // 列头排序三角指示（col → asc），由 applySortLevels 写入；点击三角可反向重排
   const [sortMarks, setSortMarks] = useState<Record<number, boolean>>({})
   // 设置单元格格式对话框（对齐 MS Excel 数字选项卡）
-  const [fmtDialog, setFmtDialog] = useState<null | { token?: string; sample: string }>(null)
+  // round70：附带 wrap 初值（自动换行复选框）与当前选区活动格
+  const [fmtDialog, setFmtDialog] = useState<null | { token?: string; sample: string; wrap?: boolean }>(null)
   // 自定义视图（localStorage 命名视图：缩放/网格线/标题/公式栏/冻结）
   const [customViewNames, setCustomViewNames] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('sam-xlsx-views') || '[]') } catch { return [] }
@@ -4551,7 +4562,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
             {/* 设置单元格格式对话框入口（对齐 MS Excel 数字组右下角启动器） */}
             <RibbonButton icon="⌸" label={tf('sheet.formatCells', '设置单元格格式')} onClick={() => {
               const cell = getCell(active.r, active.c)
-              setFmtDialog({ token: cell.fmt, sample: cell.value ?? '' })
+              setFmtDialog({ token: cell.fmt, sample: cell.value ?? '', wrap: !!cell.wrap })
             }} title={tf('sheet.formatCellsTitle', '设置单元格数字格式（数值/货币/百分比/日期，含小数位与千位分隔符）')} />
             {/* 自动求和 Σ：对选区或活动列上方连续数字区域写真公式 =SUM(...) */}
             <RibbonButton icon="Σ" label={tf('sheet.autoSum', '求和')} onClick={() => insertAutoSum()} title={tf('sheet.autoSumTitle', '对上方连续数字区域或选区写入 =SUM 公式')} />
@@ -5574,6 +5585,7 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
         <FormatCellsDialog
           sample={fmtDialog.sample}
           initToken={fmtDialog.token}
+          initWrap={fmtDialog.wrap}
           labels={{
             title: tf('sheet.fmtDialogTitle', '设置单元格格式'),
             general: tf('sheet.fmtGeneral', '常规'), number: tf('sheet.fmtNumber', '数值'),
@@ -5583,10 +5595,11 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
             symbol: tf('sheet.fmtSymbol', '货币符号'), type: tf('sheet.fmtType', '类型'),
             sample: tf('sheet.fmtSample', '示例'), notNum: tf('sheet.fmtNotNum', '（不是数值）'),
             textHint: tf('sheet.fmtTextHint', '文本格式：输入什么就显示什么（不改数值计算）'),
+            alignment: tf('sheet.fmtAlignment', '对齐'), wrapText: tf('sheet.fmtWrapText', '自动换行'),
             ok: tf('sheet.sortOk', '确定'), cancel: tf('sheet.sortCancel', '取消'),
           }}
           onClose={() => setFmtDialog(null)}
-          onApply={token => { setCellFmtRange({ fmt: token }); setFmtDialog(null) }}
+          onApply={(token, wrap) => { setCellFmtRange({ fmt: token, wrap }); setFmtDialog(null) }}
         />
       )}
 
