@@ -5003,7 +5003,24 @@ export function SpreadsheetEditor({ initialRows = 30, initialCols = 12, title, i
         {/* round51（问题2）：外层去掉 borderRadius+overflow:hidden —— border-collapse 表格配
             overflow:hidden 会把表格四周 1px 边框裁掉（尤其左上角行列标头交汇处），
             用户看起来就像"行列标头没有边框"。圆角效果由外层 boxShadow 自然勾勒。 */}
-        <table className="border-collapse text-sm select-none" style={{ background: '#ffffff', boxShadow: 'var(--shadow-sm)' }}>
+        {/* round69（用户报告"第一列无法调整宽度"）：必须用 table-layout:fixed ——
+            默认 auto 布局下，单元格内 nowrap 文本（overflow:hidden 不改变固有最小宽度）
+            会撑大列的最小内容宽度，声明的列宽（width/minWidth）被无视：长文本列实际
+            渲染宽度远大于 colWidths，拖拽列宽只在已声明值上加减，只要没超过内容固有
+            最小宽度，视觉上就纹丝不动。fixed 布局按表头声明的列宽为准（与 Excel 一致，
+            超长文本由 span 的 overflow:hidden + ellipsis 裁切），宽度值即最终渲染宽度。
+            width 用 fit-content：表格总宽 = 各列宽之和（改列宽/增删列时自动重算），
+            列宽之和超过容器时父级 overflow-auto 照常横向滚动，不会被拉伸或挤压。 */}
+        <table className="border-collapse text-sm select-none" style={{ background: '#ffffff', boxShadow: 'var(--shadow-sm)', tableLayout: 'fixed', width: 'fit-content' }}>
+          {/* round69：列宽同时用 colgroup 固化 —— fixed 布局默认按首行单元格推断列宽，
+              隐藏行列标头时首行可能是跨列合并的标题格，会按跨列把列宽均分导致错乱；
+              colgroup 始终按真实列宽逐列声明，与表头宽度一致。 */}
+          <colgroup>
+            {showHeadings && <col className="w-10 sm:w-12" />}
+            {Array.from({ length: cols }).map((_, c) => (
+              <col key={c} style={{ width: `${curColWidths[c] || 80}px` }} />
+            ))}
+          </colgroup>
           {showHeadings && (
           <thead>
             <tr>
