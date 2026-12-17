@@ -3260,7 +3260,8 @@ func writeNodeLatex(sb *strings.Builder, n *ommlNode) {
 		sb.WriteString("\\right " + close)
 	case "nary": // 求和/积分等大型运算符
 		chr := naryChrOf(n)
-		sb.WriteString(chr)
+		// 命令后补空格，避免无上下标时与后续字母黏连（\sum + x → \sumx）
+		sb.WriteString(chr + " ")
 		if sub := n.child("sub"); sub != nil {
 			sb.WriteString("_{")
 			writeChildrenLatex(sb, sub)
@@ -3412,21 +3413,58 @@ func naryChrOf(n *ommlNode) string {
 	return "\\sum"
 }
 
+// ommlSymbolCmds 把 OMML 文本里的希腊字母/数学符号映射为 LaTeX 命令。
+// 命令后统一补空格：空格在公式模式下被忽略，但能阻止相邻 run 的普通字母
+// 黏到命令名上（β 后接 e_i 曾拼出 \betae、≤ 后接 q 拼出 \leq、∈ 后接 t
+// 拼出 \int 等 —— KaTeX 整段标红）。
+var ommlSymbolCmds = map[rune]string{
+	'∑': `\sum`, '∫': `\int`, '∬': `\iint`, '∭': `\iiint`, '∮': `\oint`,
+	'∏': `\prod`, '∐': `\coprod`, '√': `\sqrt`,
+	'α': `\alpha`, 'β': `\beta`, 'γ': `\gamma`, 'δ': `\delta`, 'ε': `\varepsilon`,
+	'ϵ': `\epsilon`, 'ζ': `\zeta`, 'η': `\eta`, 'θ': `\theta`, 'ϑ': `\vartheta`,
+	'ι': `\iota`, 'κ': `\kappa`, 'λ': `\lambda`, 'μ': `\mu`, 'ν': `\nu`,
+	'ξ': `\xi`, 'π': `\pi`, 'ρ': `\rho`, 'σ': `\sigma`, 'ς': `\varsigma`,
+	'τ': `\tau`, 'υ': `\upsilon`, 'φ': `\varphi`, 'ϕ': `\phi`, 'χ': `\chi`,
+	'ψ': `\psi`, 'ω': `\omega`,
+	'Γ': `\Gamma`, 'Δ': `\Delta`, '∆': `\Delta`, 'Θ': `\Theta`, 'Λ': `\Lambda`,
+	'Ξ': `\Xi`, 'Π': `\Pi`, 'Σ': `\Sigma`, 'Υ': `\Upsilon`, 'Φ': `\Phi`,
+	'Ψ': `\Psi`, 'Ω': `\Omega`,
+	'∞': `\infty`, '∂': `\partial`, '∇': `\nabla`,
+	'≤': `\le`, '≥': `\ge`, '≠': `\ne`, '≈': `\approx`, '≡': `\equiv`,
+	'∼': `\sim`, '≅': `\cong`, '∝': `\propto`, '≪': `\ll`, '≫': `\gg`,
+	'×': `\times`, '÷': `\div`, '±': `\pm`, '∓': `\mp`, '·': `\cdot`,
+	'⋅': `\cdot`, '∗': `\ast`, '∘': `\circ`, '∙': `\bullet`,
+	'→': `\to`, '←': `\leftarrow`, '↔': `\leftrightarrow`,
+	'⇒': `\Rightarrow`, '⇐': `\Leftarrow`, '⇔': `\Leftrightarrow`,
+	'∈': `\in`, '∉': `\notin`, '∋': `\ni`, '∀': `\forall`, '∃': `\exists`,
+	'¬': `\neg`, '∧': `\wedge`, '∨': `\vee`, '∩': `\cap`, '∪': `\cup`,
+	'⊂': `\subset`, '⊃': `\supset`, '⊆': `\subseteq`, '⊇': `\supseteq`,
+	'∅': `\emptyset`, '∠': `\angle`, '⊥': `\perp`, '∥': `\parallel`,
+	'…': `\cdots`, '⋯': `\cdots`,
+}
+
 // ommlText 将 OMML 文本中的特殊字符映射为 LaTeX。
+// 单遍按 rune 扫描（旧实现对 map 逐个 ReplaceAll，顺序随机且不加分隔符），
+// 每个命令后带尾随空格，保证命令边界安全。
 func ommlText(s string) string {
-	repl := map[string]string{
-		"∑": "\\sum", "∫": "\\int", "∏": "\\prod", "√": "\\sqrt",
-		"α": "\\alpha", "β": "\\beta", "γ": "\\gamma", "δ": "\\delta",
-		"θ": "\\theta", "λ": "\\lambda", "μ": "\\mu", "π": "\\pi",
-		"σ": "\\sigma", "φ": "\\phi", "ω": "\\omega", "∞": "\\infty",
-		"≤": "\\le", "≥": "\\ge", "≠": "\\ne", "≈": "\\approx",
-		"×": "\\times", "÷": "\\div", "±": "\\pm", "→": "\\to",
-		"∈": "\\in", "∀": "\\forall", "∃": "\\exists", "∇": "\\nabla",
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\u2061' {
+			// 函数应用符（exp⁡(x) 中的隐形 U+2061）在 LaTeX 中无对应字符，直接丢弃
+			continue
+		}
+		if cmd, ok := ommlSymbolCmds[r]; ok {
+			b.WriteString(cmd)
+			b.WriteByte(' ')
+			continue
+		}
+		if r == '\u00a0' || r == '\u2009' || r == '\u202f' {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
 	}
-	for k, v := range repl {
-		s = strings.ReplaceAll(s, k, v)
-	}
-	return s
+	return b.String()
 }
 
 // readCharData 读取元素内的文本
