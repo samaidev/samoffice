@@ -54,7 +54,8 @@ const MathRun = ({ latex, fontSize, color }: { latex: string; fontSize?: number;
       if (katex && latex) {
                   try {
             el.innerHTML = ''
-            katex.render(latex, el, { displayMode: false, throwOnError: false })
+            // round86：strict:'ignore' 关闭 KaTeX 非标准输入警告刷屏（打开 47 页 PPT 实测 48 条 warn）
+            katex.render(latex, el, { displayMode: false, throwOnError: false, strict: 'ignore' })
             // round81：KaTeX 默认 .katex 字号为 1.21em，行内公式比正文大 21%
             // （第 35 页公式行因此超出文本框、末项被截）。PPT 行内公式与 run 同字号。
             const k = el.querySelector('.katex') as HTMLElement | null
@@ -775,6 +776,30 @@ const SlideThumb = memo(function SlideThumb({ slide, width, aspect = 454 / 808, 
           </div>
         ))}
       </div>
+    </div>
+  )
+})
+
+// round86：左侧缩略图懒挂载 —— 47 页 PPT 首屏只渲染视口附近（rootMargin 300px）的缩略图，
+// 其余保留同尺寸占位；滚动时 IntersectionObserver 触发真实渲染。避免打开时一次性
+// 构建 47 份完整迷你画布（含 KaTeX 公式），显著缩短首屏主线程占用。
+const LazySlideThumb = memo(function LazySlideThumb(props: { slide: Slide; width: number; aspect?: number; deco?: ShapeItem[] }) {
+  const { width, aspect = 454 / 808 } = props
+  const ref = useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = useState(false)
+  useEffect(() => {
+    if (visible) return
+    const el = ref.current
+    if (!el || typeof IntersectionObserver === 'undefined') { setVisible(true); return }
+    const io = new IntersectionObserver(entries => {
+      if (entries.some(en => en.isIntersecting)) { setVisible(true); io.disconnect() }
+    }, { rootMargin: '300px' })
+    io.observe(el)
+    return () => io.disconnect()
+  }, [visible])
+  return (
+    <div ref={ref} style={{ width, height: Math.round(width * aspect), overflow: 'hidden' }}>
+      {visible ? <SlideThumb {...props} /> : null}
     </div>
   )
 })
@@ -3130,7 +3155,8 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
       />
 
       {/* round57：幻灯片浏览视图 —— 覆盖层（常驻 display 切换）。
-          MS PPT 幻灯片浏览：概览网格，点击卡片跳转该页并返回编辑。 */}
+          MS PPT 幻灯片浏览：概览网格，点击卡片跳转该页并返回编辑。
+          round86 性能修复：内部 47 张缩略图仅在浏览模式挂载；旧版打开即渲染第二套完整缩略图。 */}
       <div
         key="ppt-browse-view"
         style={{
@@ -3140,6 +3166,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
         }}
         data-testid="ppt-browse-view"
       >
+        {browseMode && (<>
         <div className="flex items-center justify-between px-4 py-2 border-b" style={{ borderColor: 'var(--color-border)', background: 'var(--color-surface)' }}>
           <div className="flex items-center gap-3">
             <span className="text-sm font-semibold" style={{ color: 'var(--color-text)' }}>▦ {t('view.slideSorter')}</span>
@@ -3194,6 +3221,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
             ))}
           </div>
         </div>
+        </>)}
       </div>
       {/* 主体 */}
       <div className="flex flex-1 overflow-hidden min-h-0">
@@ -3209,7 +3237,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                 style={{ borderColor: i === active ? 'var(--color-primary)' : 'var(--color-border)', background: 'var(--color-surface)' }}>
                 {/* 真实迷你画布：完整渲染形状/文字样式/图片，修复缩略图只剩裸文字 */}
                 <div className="rounded overflow-hidden relative" style={{ background: s.bg }}>
-                  <SlideThumb slide={s} deco={s.deco} width={thumbWidth} aspect={deckH / deckW} />
+                  <LazySlideThumb slide={s} deco={s.deco} width={thumbWidth} aspect={deckH / deckW} />
                   {s.animations.length > 0 && (
                     <div className="absolute top-0.5 right-0.5 text-[8px] px-1 rounded" style={{ background: 'rgba(0,0,0,0.35)', color: '#fff' }}>✨{s.animations.length}</div>
                   )}

@@ -118,7 +118,9 @@ export default function PageFlow(props: PageFlowProps) {
   const mountThreshold = mountAll || cards.length <= 6 ? Infinity : 800
 
   // 懒挂载：视口附近（rootMargin）的纸卡才渲染克隆
-  const [mounted, setMounted] = useState<Record<number, boolean>>(() => (mountThreshold === Infinity ? { 0: true, 1: true, 2: true } as Record<number, boolean> : { 0: true } as Record<number, boolean>))
+  // round86：懒挂载初值只挂卡 0（测量源），其余卡由 IntersectionObserver 进入视口附近后挂载；
+  // 旧版初值 {0,1,2} 会一口气克隆 3 份全量内容。全量挂载模式仍由下方 mountThreshold===Infinity 决定。
+  const [mounted, setMounted] = useState<Record<number, boolean>>(() => ({ 0: true }))
   const cardRefs = useRef<Record<number, HTMLDivElement | null>>({})
   useEffect(() => {
     if (mountThreshold === Infinity) return

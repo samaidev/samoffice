@@ -181,7 +181,8 @@ export function MathEditorModal({ initialLatex = '', initialInline = false, init
     const katex = (window as any).katex
     if (!katex || !latex.trim()) return ''
     try {
-      return katex.renderToString(latex, { displayMode: !inline, throwOnError: false })
+      // round86：strict:'ignore' 与文档/幻灯片渲染保持一致，避免预览时 KaTeX 警告刷屏
+      return katex.renderToString(latex, { displayMode: !inline, throwOnError: false, strict: 'ignore' })
     } catch (e: any) {
       return `<span style="color:#ef4444">${e.message || '公式错误'}</span>`
     }

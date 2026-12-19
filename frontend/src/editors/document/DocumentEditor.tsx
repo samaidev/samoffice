@@ -3644,7 +3644,8 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
       const latex = node.attrs.latex || ''
       if ((window as any).katex && latex) {
         try {
-          ;(window as any).katex.render(latex, dom, { displayMode: !inlineMode(), throwOnError: false })
+          // round86：strict:'ignore' 关闭 KaTeX 对非标准 LaTeX 输入的警告刷屏（实测单文档 126 条 console.warn）
+          ;(window as any).katex.render(latex, dom, { displayMode: !inlineMode(), throwOnError: false, strict: 'ignore' })
           dom.classList.remove('sam-math-error')
         } catch {
           dom.textContent = latex
@@ -6432,6 +6433,10 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
         <div className="flex-1 overflow-auto" data-testid="word-pages-wrap" ref={pagesWrapRef}>
           {/* CSS zoom 缩放整叠纸页（WebKit/Chromium 均支持，且参与布局 → 滚动区正确） */}
           <div style={{ zoom: pagesZoom / 100, padding: 16, width: 'fit-content', margin: '0 auto' } as any}>
+          {/* round86 性能修复：PageFlow 仅在多页预览模式挂载 —— 旧版常驻导致编辑态打开
+              文档时也克隆整棵 .ProseMirror DOM（1210 块文档 ≈ 11 万节点）并反复重克隆。
+              外层 div 仍常驻，不改变兄弟结构。 */}
+          {viewMode === 'pages' && (
             <PageFlow
               testId="word-pages-flow"
               columns={pagesCols}
@@ -6444,6 +6449,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
               pad={printPad({ paperSize: pageSize, orientation, margins: docPrintMargins } as any)}
               onCount={setPagesViewCount}
             />
+          )}
           </div>
         </div>
       </div>

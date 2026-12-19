@@ -53,10 +53,50 @@ export function usePopupAutoFlip() {
       document.querySelectorAll<HTMLElement>(POPUP_SELECTOR).forEach(adjustOne)
     }
 
+    // round86 性能修复：只关心与 popup 相关的 DOM 变化，并合并同一帧内多次触发。
+    // 旧版 MutationObserver 监听 body 全部 childList/style/class 变化 —— 打开大文档时
+    // 编辑器渲染上万个节点，每一批 mutation 都触发全文档 querySelectorAll（实测单次打开
+    // docx 累计 1.2s+、pptx 0.3s+），且每个 rAF 里可能重复扫描。
+    // 现在只在「popup 自身或其内部节点样式/类名变化」「新挂载的 popup 节点」时才调度一次扫描。
+    let rafId = 0
+    const scheduleAdjust = () => {
+      if (rafId) return
+      rafId = requestAnimationFrame(() => {
+        rafId = 0
+        adjustAll()
+      })
+    }
+    // round86：只在「popup 自身/其内部节点/新挂载的 popup 节点」发生变化时才重测。
+    // 注意绝不调用 querySelector 扫描子树：大文档渲染会连续插入/修改上万个节点，
+    // 逐条扫描子树会退化成 O(N²)（实测曾把打开 docx 拖到 50s+）。
+    // 项目内 popup 均为条件挂载 <div className="... ribbon-popup/files-dropdown">，
+    // 因此新增节点本身 matches 即可命中；样式/类名变化用 closest 向上检查 popup 容器。
+    const isPopupOrInside = (node: Node | null): boolean => {
+      if (!node || node.nodeType !== 1) return false
+      const el = node as Element
+      if (typeof el.matches === 'function' && el.matches(POPUP_SELECTOR)) return true
+      return typeof el.closest === 'function' && !!el.closest(POPUP_SELECTOR)
+    }
+    const isPopupNode = (node: Node | null): boolean => {
+      if (!node || node.nodeType !== 1) return false
+      const el = node as Element
+      return typeof el.matches === 'function' && el.matches(POPUP_SELECTOR)
+    }
+
     // 1. MutationObserver: 监听 DOM 变化（popup 被创建/显示时触发）
-    const mo = new MutationObserver(() => {
-      // 用 requestAnimationFrame 等浏览器布局完成后再测量
-      requestAnimationFrame(adjustAll)
+    const mo = new MutationObserver(records => {
+      for (const m of records) {
+        if (m.type === 'attributes') {
+          // style/class 变化：目标是 popup 或在 popup 内部才需要重测
+          if (isPopupOrInside(m.target)) { scheduleAdjust(); return }
+        } else if (m.type === 'childList') {
+          // 子节点增删：目标本身在 popup 内（下拉内容延迟挂载）或新增节点就是 popup
+          if (isPopupOrInside(m.target)) { scheduleAdjust(); return }
+          for (let i = 0; i < m.addedNodes.length; i++) {
+            if (isPopupNode(m.addedNodes[i])) { scheduleAdjust(); return }
+          }
+        }
+      }
     })
     mo.observe(document.body, {
       childList: true,
@@ -65,16 +105,17 @@ export function usePopupAutoFlip() {
       attributeFilter: ['style', 'class'],
     })
 
-    // 2. 窗口尺寸变化时重新调整
-    const onResize = () => requestAnimationFrame(adjustAll)
+    // 2. 窗口尺寸变化/滚动时重新调整（同样 rAF 合并）
+    const onResize = () => scheduleAdjust()
     window.addEventListener('resize', onResize)
     window.addEventListener('scroll', onResize, true)
 
     // 3. 初始扫描一次
-    requestAnimationFrame(adjustAll)
+    scheduleAdjust()
 
     return () => {
       mo.disconnect()
+      if (rafId) cancelAnimationFrame(rafId)
       window.removeEventListener('resize', onResize)
       window.removeEventListener('scroll', onResize, true)
     }
