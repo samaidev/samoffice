@@ -514,15 +514,37 @@ export function createPaginationPlugin(
       //   - 紧跟在最后一个有内容块后自然流动，不再撑出空白纸。
       // 遇到显式 page_break 即停止豁免（显式结构是作者意图，必须尊重）。
       const tailTextless = new Set<number>()
+      // round87（用户报告"最后一页没有背景纸张和尺标"）：豁免只适用于文档末尾
+      // 【少量】 trailing 空段落（.doc 导入常在文末产生 1~2 个空段，豁免它们
+      // 防止撑出幽灵纸）。旧实现从尾部扫描时把隐藏渲染的 footnote_section
+      // （display:none，零高）也当作尾部块继续向前扫，且不限数量 —— 用户在文末
+      // 连续回车产生的几十个空段落全部被豁免：不产生断点、不计入 contentMaxY，
+      // 整页新内容落在最后一张纸之外（无纸无标尺）。
+      // 现改为：先定位最后一个有文字/显式分页符的顶级块，其后的无文字块才豁免，
+      // 且豁免总数上限 8 个（超过即视为用户有意添加的内容，必须正常分页）。
+      let lastTextIdx = -1
       for (let k = K - 1; k >= 0; k--) {
         const nm = nodes[k].type.name
+        // 隐藏的 footnote_section（display:none）虽含脚注文本，但不是正文可见内容，
+        // 不能当作"最后一个有文字块"（否则其前的尾部空段落全部失去豁免）。
+        if (nm === 'footnote_section' && children[k].offsetHeight <= 0) continue
+        // 显式分页符是作者意图的页界，等同内容锚点：其后的空段落才是"尾部"。
+        if (nm === 'page_break') { lastTextIdx = k; break }
+        if ((nodes[k].textContent || '').trim().length > 0) { lastTextIdx = k; break }
+      }
+      const TAIL_EXEMPT_MAX = 8
+      let exemptCount = 0
+      for (let k = K - 1; k > lastTextIdx; k--) {
+        const nm = nodes[k].type.name
         if (nm === 'page_break') break
-        if (rowSplittable(nm) || splittable(nm)) {
-          if ((nodes[k].textContent || '').trim().length > 0) break
+        if (rowSplittable(nm) || splittable(nm) || nm === 'paragraph' || nm === 'footnote_section') {
+          // 隐藏的 footnote_section 零高不可见，豁免不占名额
+          if (nm === 'footnote_section' && children[k].offsetHeight <= 0) { tailTextless.add(k); continue }
+          if (exemptCount >= TAIL_EXEMPT_MAX) break
           tailTextless.add(k)
+          exemptCount++
           continue
         }
-        if (nm === 'footnote_section' || nm === 'paragraph') { tailTextless.add(k); continue }
         break
       }
       for (let k = 0; k < K; k++) {
@@ -600,7 +622,11 @@ export function createPaginationPlugin(
         // 完全跳过断页决策。这类块的流内 rect 会随 NodeView 锚点轻微波动，
         // 若对其断页，断点会反复加上/移除，形成 2-cycle 震荡（分页结果来回跳、
         // 静置持续重算、boot.log 以 ~2条/秒 膨胀）。零高块不可见，断页毫无意义。
-        if (!splittable(name) && !forceBreak && blockH <= 0) {
+        // round87：此跳过必须先于 forceBreak 判定，且【不含 page_break】——
+        // 分页符标记条实测高度仅 1px 但语义上必须强制断页；隐藏的 footnote_section
+        // 若被当作普通不可拆块参与断页，会被一路推到文档末尾之后（实测 page 208），
+        // 其块页码把 pageCount 撑大几十页，文末出现大量无内容幽灵纸。
+        if (!splittable(name) && !rowSplittable(name) && name !== 'page_break' && blockH <= 0) {
           blockPage[k] = blockPageNo
           actualTops[k] = blockTop
           continue
@@ -875,6 +901,9 @@ export function createPaginationPlugin(
       // 字体加载/NodeView 抖动等瞬态会把某轮 contentMaxY 抬高一大截（虚增页数 →
       // 渲染出整页空白的“幽灵纸”）。文档未变时若 contentMaxY 突变超过一页步长，
       // 沿用上一轮的稳定值；文档变化（docSig 变）时总是接受新值。
+      // round87：守卫只应拦截"向上虚增"（幽灵纸的成因）；向下变化是内容被删除/
+      // 收缩的合法结果，必须立即接受 —— 否则删掉大段内容后纸页层停留在旧页数，
+      // 文末出现大片无内容幽灵纸。
       // round31（用户报告"文字落在两页之间的空白处"）：zoom/页边距/纸张变化
       // 是【合法的全局重排】—— contentMaxY 应随内容等比变化（110%→120% 约
       // +9% ≈ 1.65 页步长 > 1.5 阈值），被本守卫误杀 → 页数不增长 →
@@ -882,9 +911,14 @@ export function createPaginationPlugin(
       // 120% bad=9，全部集中在末两页）。metrics 签名变化时必须接受新值：
       // 把 zoom/页几何并入 docSig，zoom 一变签名即变，守卫自动放行。
       const metricsSig = [per, pageStep, m.marginTop, m.marginBottom, m.pageHeightPx, m.zoom, collapse ? 1 : 0].join('/')
-      const docSig = view.state.doc.content.size + ':' + K + ':' + metricsSig
+      // round87（用户报告"最后一页没有背景纸张和尺标"）：docSig 必须包含尾部
+      // 无文字豁免数 tailTextless —— 文末连续回车产生的空段落全部落入豁免集，
+      // 它们的数量变化不改变任何块的测量高度，旧签名（docSize+K+metrics）完全
+      // 相同，contentMaxY 的合法增长（一整页以上）被下方守卫误判为"瞬态虚增"
+      // 而回退旧值 → 纸页层停在旧页数，新内容落在最后一张纸之外（无纸无标尺）。
+      const docSig = view.state.doc.content.size + ':' + K + ':' + tailTextless.size + ':' + metricsSig
       if (docSig === lastDocSig && lastContentMaxY > 0 &&
-          Math.abs(contentMaxY - lastContentMaxY) > pageStep * 1.5) {
+          contentMaxY - lastContentMaxY > pageStep * 1.5) {
         contentMaxY = lastContentMaxY
       } else {
         lastContentMaxY = contentMaxY
@@ -983,12 +1017,29 @@ export function createPaginationPlugin(
       // 保证即使块页码映射有边界误差，第二页纸也必然出现（修复“第二页纸不显示”）。
       // contentMaxY 与 pageTopOf 同为“内容盒坐标系”（页 n 内容区顶 = n*pageStep），
       // 因此直接除以步长，不再减 marginTop（旧公式双重扣除，临界处少算一页）。
+      // round87：尾部无文字豁免块（tailTextless）不计入 contentMaxY（防 .doc
+      // 导入的尾部空段落撑出幽灵纸），但它们是【可见的行高块】，自然流动在
+      // 最后一个有内容块之后 —— 若把它们的高度补回去会跨过页界，纸张必须
+      // 覆盖到那里，否则文末回车/空段落在最后一张纸之外（无纸无标尺）。
+      // 只补“豁免块自身的自然高度”，不补断页推下量（豁免块本就不产生断点）。
+      let tailExtra = 0
+      for (const k of tailTextless) {
+        const h = children[k].offsetHeight
+        if (h > 0) tailExtra += h
+      }
+      const effectiveMaxY = contentMaxY + tailExtra
       const pageCountByContent = Math.max(
         1,
-        Math.floor(contentMaxY / pageStep) + 1,
+        Math.floor(effectiveMaxY / pageStep) + 1,
       )
       let maxPage = 0
-      for (const p of blockPage) if (p > maxPage) maxPage = p
+      for (let k = 0; k < K; k++) {
+        // round87：零高不可见块（隐藏 footnote_section 等）的块页码不参与总页数 ——
+        // 它们的自然位置可能落在很后的页（实测 page 208），但没有任何可见内容，
+        // 若计入会把 pageCount 撑大几十页，文末出现大量无内容幽灵纸。
+        if (children[k].offsetHeight <= 0 && !splittable(nodes[k].type.name) && !rowSplittable(nodes[k].type.name)) continue
+        if (blockPage[k] > maxPage) maxPage = blockPage[k]
+      }
       const pageCount = Math.max(pageCountByContent, maxPage + 1)
 
       // 注入 decoration：块级断点用 node margin-top，行级断点用 widget margin-top
