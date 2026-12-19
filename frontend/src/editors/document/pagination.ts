@@ -1302,11 +1302,15 @@ export function createPaginationPlugin(
         }
         // lastPageSig 同时包含 contentMaxY： maxY 微调而纸张数不变时也要回报 React，
         // 否则纸张过滤层停留旧值（可见纸张集合与内容脱节）。
+        // round88（用户报告最后一页仍无背景纸张/尺标）：必须回报 effectiveMaxY
+        // （含尾部豁免空段高度）。pageCount 已按 effectiveMaxY 多算出一页，
+        // 但 React 纸页层按回调传入的 maxY 过滤尾部纸页 —— 若仍传 contentMaxY，
+        // 新页（内容全为末尾空段落）会被过滤掉，表现为最后一页没有纸张和标尺。
         const sig = rects.map((r) => Math.round(r.top) + ':' + Math.round(r.height)).join('|') +
-          '#y' + Math.round(contentMaxY)
+          '#y' + Math.round(effectiveMaxY)
         if (sig !== lastPageSig) {
           lastPageSig = sig
-          onPages(rects, contentMaxY)
+          onPages(rects, effectiveMaxY)
         }
         onCount(pageCount)
         // 诊断：把真实坐标 dump 到全局变量，供外部脚本只读读取（不触发 wails bridge）
@@ -1330,6 +1334,7 @@ export function createPaginationPlugin(
             firstBlockLineCount: (lineTops[0] || []).length,
             firstBlockH: Math.round(children[0]?.offsetHeight || 0),
             contentMaxY: Math.round(contentMaxY),
+            effectiveMaxY: Math.round(effectiveMaxY),
             firstBlockLineTops: (lineTops[0] || []).slice(0, 4).map((l) => ({ top: Math.round(l.top), h: Math.round(l.height) })),
             pageRects: rects.map((r) => ({ top: Math.round(r.top), h: Math.round(r.height) })),
             lastLineOfFirstBlock: (lineTops[0] || []).length
