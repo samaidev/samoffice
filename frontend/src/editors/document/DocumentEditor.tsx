@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, Fragment } from 'react'
 import { askText } from '../../lib/askText'
 import { EditorState, NodeSelection, TextSelection, Plugin, PluginKey } from 'prosemirror-state'
 import { DOMSerializer, DOMParser as PMDOMParser } from 'prosemirror-model'
@@ -1652,6 +1652,28 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // 下限放到 20%：窄屏（手机）需要缩到 ~45% 才能让整页正文落在屏幕内
   const zoomRaw = zoomProp ?? zoomInternal
   const zoom = Number.isFinite(zoomRaw) && zoomRaw >= 20 && zoomRaw <= 300 ? zoomRaw : 100
+  const [viewMode, setViewMode] = useState<'edit' | 'pages'>('edit')
+  // 多页预览浮层打开时冻结编辑区缩放：编辑区是数万节点的超大 DOM，
+  // 改 transform 会触发整层重排重绘（大文档数秒卡顿）。返回编辑时再一次性应用。
+  const lastEditZoomRef = useRef(zoom)
+  if (viewMode !== 'pages') lastEditZoomRef.current = zoom
+  const editZoom = viewMode === 'pages' ? lastEditZoomRef.current : zoom
+  // 多页预览流的外层占位尺寸（内层用 transform: scale 缩放，只改合成不改布局）
+  const flowInnerRef = useRef<HTMLDivElement | null>(null)
+  const [flowSize, setFlowSize] = useState({ w: 0, h: 0 })
+  useLayoutEffect(() => {
+    if (viewMode !== 'pages') return
+    const el = flowInnerRef.current
+    if (!el) return
+    const upd = () => {
+      const w = el.offsetWidth, h = el.offsetHeight
+      setFlowSize(prev => (prev.w === w && prev.h === h ? prev : { w, h }))
+    }
+    upd()
+    const ro = new ResizeObserver(upd)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [viewMode])
   const setZoom = (z: number) => {
     const v = Math.max(20, Math.min(300, z))
     setZoomInternal(v)
@@ -1668,12 +1690,16 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // ── round57：多页预览视图 + 打印克隆共享构建 ──
   // 视图模式：'edit' 编辑 | 'pages' 多页预览（覆盖层常驻 display 切换，
   // 避免 pm-host 兄弟条件渲染触发 React/ProseMirror removeChild 冲突）
-  const [viewMode, setViewMode] = useState<'edit' | 'pages'>('edit')
   const [pagesViewCount, setPagesViewCount] = useState(1)
-  // 多页视图（对齐 MS Word「多页/一屏 N 页」）：每行页数 + 显示比例
-  const [pagesCols, setPagesCols] = useState(1)
-  const [pagesZoom, setPagesZoom] = useState(100)
+  // 多页视图（对齐 MS Word「多页/一屏 N 页」）：每行页数由显示比例与页面宽度自动决定
+  const [viewportW, setViewportW] = useState(0)
   const pagesWrapRef = useRef<HTMLDivElement | null>(null)
+  const autoPagesRef = useRef(false)
+  const manualBackZoomRef = useRef<number | null>(null)
+  // 每次进入多页预览都换一个内容缓存键 → PageFlow 只克隆一次文档 DOM，
+  // 之后在这个浮层里缩放/滚动都复用同一份内容（大文档不再每次缩放重克隆）
+  const [pagesEpoch, setPagesEpoch] = useState(0)
+  const openPages = (auto: boolean) => { autoPagesRef.current = auto; setPagesEpoch(e => e + 1); setViewMode('pages') }
 
 
   const [inTable, setInTable] = useState(false)
@@ -2106,28 +2132,6 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const printPaperW = (st: any) => { const pp = PAPER_SIZES[st.paperSize] || PAPER_SIZES.A4; return (st.orientation === 'landscape' ? pp.h : pp.w) * 1.5 }
   const printPaperH = (st: any) => { const pp = PAPER_SIZES[st.paperSize] || PAPER_SIZES.A4; return (st.orientation === 'landscape' ? pp.w : pp.h) * 1.5 }
   const printContentH = (st: any) => Math.max(60, printPaperH(st) - (st.margins.top + st.margins.bottom) * 1.5)
-  // 多页视图的显示比例：对标 MS Word 打印预览/多页视图的「页宽」「整页」。
-  // 按当前每行页数与纸张尺寸把 N 页刚好装进窗口，算成百分比写到 pagesZoom。
-  const fitPages = (mode: 'width' | 'page', colsArg?: number) => {
-    const el = pagesWrapRef.current
-    if (!el) return
-    const cols = Math.max(1, colsArg ?? pagesCols)
-    const st = { paperSize: pageSize, orientation, margins: docPrintMargins } as any
-    const pw = printPaperW(st), ph = printPaperH(st)
-    const availW = Math.max(120, el.clientWidth - 32)
-    const availH = Math.max(120, el.clientHeight - 32)
-    const zW = availW / (cols * pw + (cols - 1) * 18)
-    const zH = availH / (ph + 34)
-    const z = mode === 'width' ? zW : Math.min(zW, zH)
-    setPagesZoom(Math.max(30, Math.min(200, Math.round(z * 100))))
-  }
-  // 进入多页视图 / 改变每行页数时自动适应宽度（MS Word 多页视图的默认行为）
-  useEffect(() => {
-    if (viewMode !== 'pages') return
-    const id = requestAnimationFrame(() => fitPages('width'))
-    return () => cancelAnimationFrame(id)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewMode, pagesCols, pageSize, orientation, docMargins.top, docMargins.left])
   const printPad = (st: any) => ({ top: st.margins.top * 1.5, right: st.margins.right * 1.5, bottom: st.margins.bottom * 1.5, left: st.margins.left * 1.5 })
 
   // 克隆 .ProseMirror DOM → 带清理的预览内容节点（打印预览/拼版打印/多页预览共用）。
@@ -2261,6 +2265,49 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     window.addEventListener('resize', autoFitZoom)
     return () => window.removeEventListener('resize', autoFitZoom)
   }, [autoFitZoom])
+  // 一屏显示多少页：由显示比例（每页的屏幕宽度）与窗口可视宽度决定，
+  // 例如 A4 纸 794px @100%，窗口 1400px → 缩小到 50% 时一屏并排 3 页。
+  const PAGE_GAP = 18
+  const pagesPerRow = Math.max(1, Math.min(8, Math.floor((Math.max(200, viewportW - 40) + PAGE_GAP) / (pageWidthPx * zoom / 100 + PAGE_GAP))))
+  // 多页视图（PageFlow）的纸张卡是 mm×1.5 的预览坐标系，换算成与编辑视图相同的显示比例
+  const pagesZoom = Math.max(10, Math.min(500, Math.round(zoom * pageWidthPx / printPaperW({ paperSize: pageSize, orientation } as any))))
+  // 「页宽」「整页」：直接算出对应的缩放百分比（统一走 setZoom，右下角百分比同步）
+  const fitPages = (mode: 'width' | 'page') => {
+    const el = pagesWrapRef.current || leftScrollRef.current
+    if (!el) return
+    const availW = Math.max(120, el.clientWidth - 40)
+    const availH = Math.max(120, el.clientHeight - 40)
+    const zW = availW / pageWidthPx
+    const zH = (availH - 34) / pageHeightPx
+    const z = mode === 'width' ? zW : Math.min(zW, zH)
+    setZoom(Math.max(20, Math.min(300, Math.round(z * 100))))
+  }
+  // 测量编辑区可视宽度（缩放/窗口/侧栏变化时重算每行页数）
+  useEffect(() => {
+    const el = leftScrollRef.current
+    if (!el) return
+    const upd = () => setViewportW(el.clientWidth)
+    upd()
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') { ro = new ResizeObserver(upd); ro.observe(el) }
+    window.addEventListener('resize', upd)
+    return () => { ro?.disconnect(); window.removeEventListener('resize', upd) }
+  }, [])
+  // 缩放变化后清除「手动返回编辑」的抑制标记
+  useEffect(() => {
+    if (manualBackZoomRef.current !== null && manualBackZoomRef.current !== zoom) manualBackZoomRef.current = null
+  }, [zoom])
+  // 右下角百分比/加减号缩放：缩小到一屏能并排放下多页时自动切到多页排布，
+  // 放大到一屏只放得下一页时自动回到编辑视图（对齐 Word「一屏多页」）
+  useEffect(() => {
+    if (viewMode === 'pages') {
+      if (autoPagesRef.current && pagesPerRow <= 1) { autoPagesRef.current = false; setViewMode('edit') }
+      return
+    }
+    if (pagesPerRow >= 2 && window.innerWidth > 900 && !compareTarget && !splitWindow && manualBackZoomRef.current !== zoom) {
+      openPages(true)
+    }
+  }, [pagesPerRow, viewMode, zoom, compareTarget, splitWindow])
   // 页面设置持久化：UDM.pageSetup（twips），保存/加载随文档走（此前纸张/页边距/分栏刷新即丢）
   const pageSetupRef = useRef<any>(null)
   pageSetupRef.current = {
@@ -2338,6 +2385,8 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // round35：批注布局触发（数据/交互/几何变化跑一帧；滚动 rAF 节流）。
   // 定义在全部依赖变量声明之后（zoom/pageRects/whiteSpaceHidden/docMargins 等）。
   useEffect(() => {
+    // 多页预览浮层盖住编辑区时不做批注/分页重算（隐藏编辑区不可见，重算大文档会卡顿）
+    if (viewMode === 'pages') return
     const id = requestAnimationFrame(runCommentsLayout)
     // round36 补丁：末锚点稳态兜底 —— 文档底部分页引擎的最终重排发生在
     // 批注布局之后（pageRects 引用不变 → 本 effect 不重跑），末条批注
@@ -2353,7 +2402,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     const t3 = window.setTimeout(() => requestAnimationFrame(runCommentsLayout), 2500)
     return () => { cancelAnimationFrame(id); window.clearTimeout(t1); window.clearTimeout(t2); window.clearTimeout(t3) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comments, activeComment, editingComment, zoom, pageRects, whiteSpaceHidden, docMargins, comments.length > 0])
+  }, [comments, activeComment, editingComment, zoom, pageRects, whiteSpaceHidden, docMargins, comments.length > 0, viewMode])
   useEffect(() => {
     const scroll = leftScrollRef.current
     if (!scroll || comments.length === 0) return
@@ -2424,6 +2473,9 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // 直接 schedule（rAF 内重算并按需 dispatch 新装饰），双保险保留
   // 原空事务（触发其他监听 forcePaginate 的逻辑）。
   useEffect(() => {
+    // 多页预览浮层下编辑区被遮住：跳过重分页（缩小/放大只改浮层缩放，
+    // 大文档每次重分页要数秒）；返回编辑视图时 viewMode 变化会补一次重算
+    if (viewMode === 'pages') return
     const v = viewRef.current
     if (!v) return
     const id = requestAnimationFrame(() => {
@@ -2438,7 +2490,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
       ;(window as any).__pgRecompute?.()
     }))
     return () => { cancelAnimationFrame(id); cancelAnimationFrame(id2) }
-  }, [zoom, pageSize, orientation, docMargins, pageWidthPx, pageHeightPx, docColumns, whiteSpaceHidden])
+  }, [zoom, pageSize, orientation, docMargins, pageWidthPx, pageHeightPx, docColumns, whiteSpaceHidden, viewMode])
 
   // 供 tablePlugins（AutoFit/拖拽）读取缩放比例：getBoundingClientRect 返回视觉像素，
   // 布局坐标 = 视觉坐标 / (zoom/100)
@@ -5326,16 +5378,16 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
 
         {ribbonTab === 'view' && (<>
           <RibbonGroup label={t('doc.zoom')}>
-            <RibbonButton icon="−" label={t('doc.zoomOut')} onClick={() => setZoom(Math.max(50, zoom - 10))} />
+            <RibbonButton icon="−" label={t('doc.zoomOut')} onClick={() => setZoom(Math.max(20, zoom - 10))} />
             <div className="flex flex-col items-center px-1">
               <input
                 type="number"
                 value={zoom}
-                min={50}
+                min={20}
                 max={300}
                 onChange={e => {
                   const v = parseInt(e.target.value) || 100
-                  setZoom(Math.max(50, Math.min(300, v)))
+                  setZoom(Math.max(20, Math.min(300, v)))
                 }}
                 className="text-center text-xs rounded w-12 px-1 py-0.5"
                 style={{ background: 'var(--color-surface)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
@@ -5399,7 +5451,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             } catch { /* 选区快照失败不阻塞打印 */ }
             setPrintSelectionHTML(html)
             setPrintDialogOpen(true)
-          }} data-testid="word-print-btn" /><RibbonButton icon="📄" label={t('view.multiPagePreview')} onClick={() => setViewMode('pages')} data-testid="word-pages-btn" title={t('view.multiPagePreview')} /></RibbonGroup>
+          }} data-testid="word-print-btn" /><RibbonButton icon="📄" label={t('view.multiPagePreview')} onClick={() => openPages(false)} data-testid="word-pages-btn" title={t('view.multiPagePreview')} /></RibbonGroup>
         </>)}
       </div>
       )}
@@ -5743,7 +5795,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
           borderRadius: '8px',
           background: 'transparent',
           width: pageWidthPx,
-          minHeight: pageRefMinH * (zoom / 100),
+          minHeight: pageRefMinH * (editZoom / 100),
           overflow: 'visible',
         }}
       >
@@ -5757,7 +5809,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
         <div
           style={{
             width: pageWidthPx,
-            ...(zoom !== 100 ? { transform: `scale(${zoom / 100})`, transformOrigin: 'top center' } : {}),
+            ...(editZoom !== 100 ? { transform: `scale(${editZoom / 100})`, transformOrigin: 'top center' } : {}),
           }}
         >
         {/* 纸页背景层：每张纸依据分页引擎算出的实际内容位置绘制，与内容严格对齐 */}
@@ -6392,7 +6444,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
         key="doc-pages-view"
         style={{
           display: viewMode === 'pages' ? 'flex' : 'none',
-          position: 'fixed', inset: 0, zIndex: 60, background: 'var(--color-bg)',
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 'var(--app-footer-h, 32px)', zIndex: 60, background: 'var(--color-bg)',
           flexDirection: 'column',
         }}
         data-testid="word-pages-view"
@@ -6402,46 +6454,40 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             <span className="text-sm font-semibold" style={{ color: 'var(--color-text)' }}>📄 {t('view.multiPagePreview')}</span>
             <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{tf('view.pagesTotal', `共 ${pagesViewCount} 页`, { n: pagesViewCount })}</span>
           </div>
-          {/* 对齐 MS Word 多页视图：每行页数 + 显示比例 + 页宽/整页/100% */}
+          {/* 对齐 MS Word 多页视图：显示比例决定一屏并排几页（按页面宽度自动计算） */}
           <div className="flex items-center gap-1">
-            <span className="text-xs mr-1" style={{ color: 'var(--color-text-muted)' }}>{tf('view.perRow', '每行页数', {})}</span>
-            {[1, 2, 3, 4].map(n => (
-              <button key={n} data-testid={`word-pages-cols-${n}`} onClick={() => setPagesCols(n)} type="button"
-                className="px-2 py-1 text-xs rounded-md"
-                style={{
-                  border: '1px solid var(--color-border)', minWidth: 26,
-                  background: pagesCols === n ? 'var(--color-primary)' : 'transparent',
-                  color: pagesCols === n ? 'white' : 'var(--color-text-secondary)',
-                }}>{n}</button>
-            ))}
+            <span data-testid="word-pages-cols-auto" className="text-xs mr-1" style={{ color: 'var(--color-text-muted)' }}>每行 {pagesPerRow} 页</span>
             <div className="toolbar-divider" />
-            <button onClick={() => setPagesZoom(z => Math.max(30, z - 10))} className="toolbar-btn" title={t('doc.zoomOut')} type="button">−</button>
-            <span data-testid="word-pages-zoom" className="text-xs" style={{ width: 44, textAlign: 'center', color: 'var(--color-text)' }}>{pagesZoom}%</span>
-            <button onClick={() => setPagesZoom(z => Math.min(200, z + 10))} className="toolbar-btn" title={t('doc.zoomIn')} type="button">+</button>
+            <button onClick={() => setZoom(Math.max(20, Math.round(zoom) - 10))} className="toolbar-btn" title={t('doc.zoomOut')} type="button">−</button>
+            <span data-testid="word-pages-zoom" className="text-xs" style={{ width: 44, textAlign: 'center', color: 'var(--color-text)' }}>{Math.round(zoom)}%</span>
+            <button onClick={() => setZoom(Math.min(300, Math.round(zoom) + 10))} className="toolbar-btn" title={t('doc.zoomIn')} type="button">+</button>
             <button onClick={() => fitPages('width')} data-testid="word-pages-fit-width" type="button"
               className="px-2 py-1 text-xs rounded-md" style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>{tf('view.fitWidth', '页宽', {})}</button>
             <button onClick={() => fitPages('page')} data-testid="word-pages-fit-page" type="button"
               className="px-2 py-1 text-xs rounded-md" style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>{tf('view.fitPage', '整页', {})}</button>
-            <button onClick={() => setPagesZoom(100)} data-testid="word-pages-zoom-100" type="button"
+            <button onClick={() => setZoom(100)} data-testid="word-pages-zoom-100" type="button"
               className="px-2 py-1 text-xs rounded-md" style={{ border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>100%</button>
           </div>
           <button
             data-testid="word-pages-back"
-            onClick={() => setViewMode('edit')}
+            onClick={() => { manualBackZoomRef.current = zoom; autoPagesRef.current = false; setViewMode('edit') }}
             className="px-3 py-1.5 text-xs rounded-md font-medium"
             style={{ background: 'var(--color-primary)', color: 'white' }}
           >← {t('view.backToEdit')}</button>
         </div>
         <div className="flex-1 overflow-auto" data-testid="word-pages-wrap" ref={pagesWrapRef}>
-          {/* CSS zoom 缩放整叠纸页（WebKit/Chromium 均支持，且参与布局 → 滚动区正确） */}
-          <div style={{ zoom: pagesZoom / 100, padding: 16, width: 'fit-content', margin: '0 auto' } as any}>
+          {/* 缩放整叠纸页：用 transform: scale + 外层占位尺寸（只改合成不改布局）。
+              CSS zoom 会让内部克隆的整棵文档 DOM 每次缩放都重新布局（大文档数秒卡顿）。 */}
+          <div style={{ width: flowSize.w * pagesZoom / 100, height: flowSize.h * pagesZoom / 100, margin: '0 auto' }}>
+          <div ref={flowInnerRef} style={{ width: 'fit-content', padding: 16, transform: `scale(${pagesZoom / 100})`, transformOrigin: 'top left' }}>
           {/* round86 性能修复：PageFlow 仅在多页预览模式挂载 —— 旧版常驻导致编辑态打开
               文档时也克隆整棵 .ProseMirror DOM（1210 块文档 ≈ 11 万节点）并反复重克隆。
               外层 div 仍常驻，不改变兄弟结构。 */}
           {viewMode === 'pages' && (
             <PageFlow
               testId="word-pages-flow"
-              columns={pagesCols}
+              contentKey={pagesEpoch}
+              columns={pagesPerRow}
               measureScale={pagesZoom / 100}
               paperBg={bgColor}
               renderContent={() => buildPrintClone({ paperSize: pageSize, orientation, margins: docPrintMargins } as any, '#1f2937')}
@@ -6452,6 +6498,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
               onCount={setPagesViewCount}
             />
           )}
+          </div>
           </div>
         </div>
       </div>

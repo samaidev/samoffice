@@ -434,15 +434,18 @@ func defaultClrMap() map[string]string {
 
 // findThemePath 找第一个主题文件
 func findThemePath(files map[string]*zip.File) string {
-	names := make([]string, 0, 4)
-	for name := range files {
-		if strings.HasPrefix(name, "ppt/theme/theme") && strings.HasSuffix(name, ".xml") {
-			names = append(names, name)
+	// 先找 PPT 主题，再找 Word 主题（docx 复用 SmartArt 渲染时需要 word/theme/theme1.xml）
+	for _, prefix := range []string{"ppt/theme/theme", "word/theme/theme"} {
+		names := make([]string, 0, 4)
+		for name := range files {
+			if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".xml") {
+				names = append(names, name)
+			}
 		}
-	}
-	sort.Strings(names)
-	if len(names) > 0 {
-		return names[0]
+		if len(names) > 0 {
+			sort.Strings(names)
+			return names[0]
+		}
 	}
 	return ""
 }

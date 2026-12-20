@@ -25,7 +25,7 @@ import { decideOpen } from './lib/openroute'
 type Tab = 'document' | 'spreadsheet' | 'slide' | 'markdown' | 'html' | 'pdf' | 'about'
 
 // 应用版本号（底部状态栏展示；发版时同步更新）
-const APP_VERSION = 'v0.8.43'
+const APP_VERSION = 'v0.8.44'
 // [err-report-v2] 暴露版本给 window —— index.html 的崩溃覆盖层报送时读取
 ;(window as any).samofficeVersion = APP_VERSION
 
@@ -387,7 +387,7 @@ ${t('sample.md.more')}
       if (w.sheets) setSheetInitial(w.sheets.map(s => ({ ...s })))
     }
     setSlideEpoch(w.slideEpoch)
-    setDocZoom(Number.isFinite(w.zoom) && w.zoom >= 50 && w.zoom <= 300 ? w.zoom : 100)
+    setDocZoom(Number.isFinite(w.zoom) && w.zoom >= 20 && w.zoom <= 300 ? w.zoom : 100)
     setSpellErrors(w.spellErrors ?? [])
   }
 
@@ -740,6 +740,20 @@ ${t('sample.md.more')}
   const [wordCount, setWordCount] = useState(0)
   const [charCount, setCharCount] = useState(0)
   const [docZoom, setDocZoom] = useState(100)
+  const [slideZoom, setSlideZoom] = useState(100)
+  // 底部状态栏高度写进 CSS 变量，编辑器全屏浮层（多页视图）据此避开状态栏，
+  // 让右下角的百分比/加减号缩放控件始终可见可用
+  const footerRef = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    const el = footerRef.current
+    if (!el) return
+    const upd = () => document.documentElement.style.setProperty('--app-footer-h', el.offsetHeight + 'px')
+    upd()
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') { ro = new ResizeObserver(upd); ro.observe(el) }
+    window.addEventListener('resize', upd)
+    return () => { ro?.disconnect(); window.removeEventListener('resize', upd) }
+  }, [])
   const [mdContent, setMdContent] = useState(sampleMd)
   const [htmlContent, setHtmlContent] = useState(sampleHtml)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -2434,6 +2448,8 @@ ${t('sample.md.more')}
             <SlideEditor
               key={`${activeWindowId}-${slideEpoch}-s${sharedEpoch}`}
               initialSlides={slideInitial || undefined}
+              zoom={slideZoom}
+              onZoomChange={setSlideZoom}
               onSlidesChange={handleSlideSnapshot}
               onSave={() => { void handleSave('', { forceDialog: false }) }}
               remoteShareEnabled={remoteShareOn}
@@ -2649,6 +2665,7 @@ ${t('sample.md.more')}
 
       {/* 底部状态栏 */}
       <footer
+        ref={footerRef}
         className="text-xs px-3 sm:px-5 py-1.5 flex items-center gap-3 flex-shrink-0"
         style={{ background: 'var(--color-text)', color: 'var(--color-surface)', flexWrap: 'nowrap' }}
       >
@@ -2674,25 +2691,32 @@ ${t('sample.md.more')}
         {spellErrors.length > 0 && (
           <span className="opacity-70 hidden md:inline flex-shrink-0 whitespace-nowrap">{spellErrors.length} {t('app.spellErrors')}</span>
         )}
-        {/* Word 缩放控件 (窗口整体右下角, 仅文档 Tab 显示) */}
-        {tab === 'document' && (
-          <div className="flex items-center gap-1 flex-shrink-0">
-            <button onClick={() => setDocZoom(Math.max(50, docZoom - 10))} className="px-1.5 py-0.5 rounded hover:bg-white/15 transition-colors" title={t('app.zoomOut') || '缩小 (Ctrl+-)'} style={{ minWidth: 20 }}>−</button>
-            <input
-              type="number"
-              value={docZoom}
-              min={50}
-              max={300}
-              onChange={e => { const v = parseInt(e.target.value) || 100; setDocZoom(Math.max(50, Math.min(300, v))) }}
-              className="text-center rounded w-10 px-0.5 py-0.5"
-              style={{ background: 'rgba(255,255,255,0.15)', color: 'var(--color-surface)', border: '1px solid rgba(255,255,255,0.2)', fontSize: '10px' }}
-              title={t('app.zoom') || '缩放'}
-            />
-            <span className="opacity-70" style={{ fontSize: '10px' }}>%</span>
-            <button onClick={() => setDocZoom(Math.min(300, docZoom + 10))} className="px-1.5 py-0.5 rounded hover:bg-white/15 transition-colors" title={t('app.zoomIn') || '放大 (Ctrl+=)'} style={{ minWidth: 20 }}>+</button>
-            <button onClick={() => setDocZoom(100)} className="px-1.5 py-0.5 rounded hover:bg-white/15 transition-colors opacity-80" style={{ fontSize: '10px' }}>100%</button>
-          </div>
-        )}
+        {/* 缩放控件 (窗口整体右下角, Word / PPT Tab 显示)：百分比决定一屏显示多少页/张 */}
+        {(tab === 'document' || tab === 'slide') && (() => {
+          const z = tab === 'slide' ? slideZoom : docZoom
+          const setZ = (v: number) => {
+            const nv = Math.max(20, Math.min(300, v))
+            if (tab === 'slide') setSlideZoom(nv); else setDocZoom(nv)
+          }
+          return (
+            <div className="flex items-center gap-1 flex-shrink-0">
+              <button onClick={() => setZ(z - 10)} className="px-1.5 py-0.5 rounded hover:bg-white/15 transition-colors" title={t('app.zoomOut') || '缩小 (Ctrl+-)'} style={{ minWidth: 20 }}>−</button>
+              <input
+                type="number"
+                value={z}
+                min={20}
+                max={300}
+                onChange={e => { const v = parseInt(e.target.value) || 100; setZ(v) }}
+                className="text-center rounded w-10 px-0.5 py-0.5"
+                style={{ background: 'rgba(255,255,255,0.15)', color: 'var(--color-surface)', border: '1px solid rgba(255,255,255,0.2)', fontSize: '10px' }}
+                title={t('app.zoom') || '缩放'}
+              />
+              <span className="opacity-70" style={{ fontSize: '10px' }}>%</span>
+              <button onClick={() => setZ(z + 10)} className="px-1.5 py-0.5 rounded hover:bg-white/15 transition-colors" title={t('app.zoomIn') || '放大 (Ctrl+=)'} style={{ minWidth: 20 }}>+</button>
+              <button onClick={() => setZ(100)} className="px-1.5 py-0.5 rounded hover:bg-white/15 transition-colors opacity-80" style={{ fontSize: '10px' }}>100%</button>
+            </div>
+          )
+        })()}
         <span className="opacity-50">{APP_VERSION}</span>
       </footer>
 

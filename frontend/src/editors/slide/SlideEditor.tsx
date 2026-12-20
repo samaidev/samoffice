@@ -837,7 +837,7 @@ function MenuItem({ label, icon, onClick, disabled, danger }: any) {
   )
 }
 
-export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShareEnabled, shareId, shareTitle, onToast }: {
+export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShareEnabled, shareId, shareTitle, onToast, zoom: zoomProp, onZoomChange }: {
   initialSlides?: SlideData[]
   onSlidesChange?: (slides: SlideData[]) => void
   onSave?: () => void
@@ -845,6 +845,8 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
   shareId?: string
   shareTitle?: string
   onToast?: (msg: string) => void
+  zoom?: number
+  onZoomChange?: (z: number) => void
 }) {
   const { t, tf } = useI18n()
 
@@ -1227,7 +1229,20 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
     setDeckH(prev => (prev === ph ? prev : ph))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialSlides])
-  const [zoom, setZoom] = useState(100)
+  const [zoomInternal, setZoomInternal] = useState(100)
+  const zoomRaw = zoomProp ?? zoomInternal
+  const zoom = Number.isFinite(zoomRaw) && zoomRaw >= 20 && zoomRaw <= 300 ? zoomRaw : 100
+  const setZoom = (z: number) => {
+    const v = Math.max(20, Math.min(300, z))
+    setZoomInternal(v)
+    if (onZoomChange) onZoomChange(v)
+  }
+  // 一屏显示多少张幻灯片：由显示比例（每张的屏幕宽度）与画布区宽度决定。
+  // 例如窗口 1400px 时，缩放降到 60% 可以并排显示 2 张，降到 40% 显示 3 张。
+  const [canvasW, setCanvasW] = useState(0)
+  const SLIDE_GAP = 16
+  const slideDisplayW = 808 * zoom / 100
+  const slidesPerRow = Math.max(1, Math.min(8, Math.floor((Math.max(200, canvasW - 48) + SLIDE_GAP) / (slideDisplayW + SLIDE_GAP))))
   // 窄屏（手机）自适应：把画布缩到屏幕宽度内，避免 808px 宽的幻灯片溢出可视区
   const canvasWrapRef = useRef<HTMLDivElement | null>(null)
   const autoZoomRef = useRef<number | null>(null)
@@ -1236,6 +1251,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
     const fit = () => {
       const el = canvasWrapRef.current
       if (!el) return
+      setCanvasW(el.clientWidth)
       if (window.innerWidth > 768) {
         if (autoZoomRef.current != null) {
           const prev = autoZoomRef.current
@@ -3123,9 +3139,9 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
               title={t('slide.handoutTitle') || '讲义页的页眉/页脚/日期/页码，打印讲义时应用'} />
           </RibbonGroup>
           <RibbonGroup label={t('slide.zoom')}>
-            <RibbonButton icon="−" label={t('slide.zoomOut')} onClick={() => setZoom(Math.max(50, zoom - 25))} />
+            <RibbonButton icon="−" label={t('slide.zoomOut')} onClick={() => setZoom(Math.max(20, zoom - 25))} />
             <div className="flex flex-col items-center px-2"><span style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)' }}>{zoom}%</span></div>
-            <RibbonButton icon="+" label={t('slide.zoomIn')} onClick={() => setZoom(Math.min(150, zoom + 25))} />
+            <RibbonButton icon="+" label={t('slide.zoomIn')} onClick={() => setZoom(Math.min(300, zoom + 25))} />
             <RibbonButton icon="▮" label="100%" onClick={() => setZoom(100)} />
           </RibbonGroup>
           <RibbonGroup label={t('slide.navigation')}>
@@ -3254,7 +3270,7 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
         </div>
 
         {/* 中间画布（高度随页面比例：宽 808 固定，高 = 808·pageH/pageW） */}
-        <div ref={canvasWrapRef} className="flex-1 flex items-center justify-center p-3 sm:p-6 overflow-auto min-h-0" style={{ background: 'var(--color-bg-alt)' }}>
+        <div ref={canvasWrapRef} className="flex-1 flex items-center justify-center p-3 sm:p-6 overflow-auto min-h-0" style={{ background: 'var(--color-bg-alt)', alignItems: (slidesPerRow >= 2 && !handoutView && !masterView) ? 'flex-start' : undefined }}>
           {handoutView ? (
             /* round66：讲义母版视图（对齐 MS PPT「讲义母版」）—— A4 纵向纸张编辑卡：
                四占位符（日期左上/页眉右上/页脚左下/页码右下）+ 样式（字号/颜色），
@@ -3314,6 +3330,28 @@ export function SlideEditor({ initialSlides, onSlidesChange, onSave, remoteShare
                 </label>
               </div>
             </div>
+          ) : slidesPerRow >= 2 && !masterView ? (
+          /* 一屏多张：缩放变小时按页面宽度自动并排显示多张幻灯片，点击卡片切换当前页 */
+          <div className="grid items-start" data-testid="ppt-multi-view"
+            style={{ gridTemplateColumns: `repeat(${slidesPerRow}, ${Math.round(slideDisplayW)}px)`, gap: SLIDE_GAP, justifyContent: 'center', width: '100%' }}>
+            {slides.map((sl, i) => (
+              <div
+                key={sl.id}
+                data-testid={`ppt-multi-card-${i}`}
+                onClick={() => switchSlide(i)}
+                className="cursor-pointer rounded-lg overflow-hidden border-2 transition-all hover:shadow-lg"
+                style={{ borderColor: i === active ? 'var(--color-primary)' : 'var(--color-border)', background: 'var(--color-surface)' }}
+              >
+                <div style={{ background: sl.bg }}>
+                  <SlideThumb slide={sl} deco={sl.deco} width={Math.round(slideDisplayW)} aspect={deckH / deckW} />
+                </div>
+                <div className="flex items-center justify-between px-2 py-1">
+                  <span className="text-xs" style={{ color: 'var(--color-text)' }}>{i + 1}. {sl.title || `Slide ${i + 1}`}</span>
+                  {sl.notes ? <span className="text-[10px]" style={{ color: 'var(--color-text-muted)' }}>🗒</span> : null}
+                </div>
+              </div>
+            ))}
+          </div>
           ) : (
           <>
           {/* slide-canvas：打印选择器锚点（PrintDialog printSelector 与 e2e 依赖） */}

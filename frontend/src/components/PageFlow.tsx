@@ -41,6 +41,8 @@ export interface PageFlowProps {
   measureScale?: number
   /** 纸张底色（夜间模式用深色纸；打印路径保持白色） */
   paperBg?: string
+  /** 内容缓存键（可选）：不变时复用首次 renderContent 的结果，缩放/重渲染不再重新克隆整棵文档 DOM */
+  contentKey?: string | number
 }
 
 interface CellGrid { cols: number; rows: number }
@@ -57,7 +59,19 @@ function gridFor(per: number): CellGrid {
 }
 
 export default function PageFlow(props: PageFlowProps) {
-  const { renderContent, contentH, paperW, paperH, pad, pages, perPage = 1, onCount, mountAll, testId, columns = 1, measureScale = 1, paperBg = '#fff' } = props
+  const { renderContent, contentH, paperW, paperH, pad, pages, perPage = 1, onCount, mountAll, testId, columns = 1, measureScale = 1, paperBg = '#fff', contentKey } = props
+  // 内容缓存：大文档克隆一次代价很高（4MB DOM）；参与方用 contentKey 控制何时重新克隆。
+  // 未传 contentKey 时保持旧行为（每次渲染重新调用 renderContent）。
+  const contentCacheRef = useRef<{ key: string | number; node: React.ReactNode } | null>(null)
+  let contentNode: React.ReactNode
+  if (contentKey !== undefined) {
+    if (!contentCacheRef.current || contentCacheRef.current.key !== contentKey) {
+      contentCacheRef.current = { key: contentKey, node: renderContent() }
+    }
+    contentNode = contentCacheRef.current.node
+  } else {
+    contentNode = renderContent()
+  }
   // 外层用 CSS zoom 缩放时，getBoundingClientRect 返回的是缩放后像素，而 contentH 是
   // 未缩放口径 —— 测量时除回缩放比，页码才不会随显示比例变多/变少。
   const MZ = measureScale > 0 ? measureScale : 1
@@ -180,7 +194,7 @@ export default function PageFlow(props: PageFlowProps) {
                         ref={ci === 0 && p === cardPages[0] ? firstContentRef : undefined}
                         style={{ transform: `scale(${K}) translateY(${-(flowP - 1) * contentH}px)`, transformOrigin: 'top left', width: innerW }}
                       >
-                        {renderContent()}
+                        {contentNode}
                       </div>
                     </div>
                   )

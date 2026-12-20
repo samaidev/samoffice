@@ -16,6 +16,7 @@ import (
 
 	"github.com/zai/samoffice/internal/core"
 	"github.com/zai/samoffice/internal/ooxmlchart"
+	"github.com/zai/samoffice/internal/parser/pptx"
 )
 
 // Parser 实现 core.Parser 接口
@@ -1126,7 +1127,7 @@ func (g *wpgGroup) svgImage(media *docMedia) (*core.InlineImage, bool) {
 // 返回 core.InlineImage（宽高按 EMU/9525 转 px）；无图片时返回 nil。
 // wpg:wgp 组合图形按子项 a:xfrm 拼成一张 SVG。
 func readDrawing(dec *xml.Decoder, media *docMedia) (*core.InlineImage, []core.Block) {
-	embed, chartRID, cx, cy := "", "", "", ""
+	embed, chartRID, dgmDM, cx, cy := "", "", "", "", ""
 	var boxes []core.Block
 	var para *core.Paragraph
 	var run *core.Text
@@ -1241,6 +1242,11 @@ func readDrawing(dec *xml.Decoder, media *docMedia) (*core.InlineImage, []core.B
 				if chartRID == "" {
 					chartRID = attrOf(t, "id")
 				}
+			case "relIds":
+				// SmartArt（dgm:relIds）：r:dm → diagrams/dataN.xml
+				if dgmDM == "" {
+					dgmDM = attrOf(t, "dm")
+				}
 			case "extent":
 				if cx == "" {
 					cx = attrOf(t, "cx")
@@ -1293,6 +1299,12 @@ func readDrawing(dec *xml.Decoder, media *docMedia) (*core.InlineImage, []core.B
 	if embed == "" && chartRID != "" {
 		// c:chart → 图表部件渲染为 SVG 图片（Word 里是原生图表，这里是近似静态图）
 		if src, ok := media.chartSVGDataURI(chartRID); ok {
+			return &core.InlineImage{Src: src, Width: emuToPx(cx), Height: emuToPx(cy)}, boxes
+		}
+	}
+	if embed == "" && dgmDM != "" && cx != "" && cy != "" {
+		// SmartArt 流程图：复用 PPT 引擎把 diagrams/drawingN.xml 预渲染形状转 SVG
+		if src, ok := media.smartArtSVG(dgmDM, cx, cy); ok {
 			return &core.InlineImage{Src: src, Width: emuToPx(cx), Height: emuToPx(cy)}, boxes
 		}
 	}
@@ -1351,6 +1363,81 @@ func (m *docMedia) readByRID(rid string) ([]byte, bool) {
 		return nil, false
 	}
 	return raw, true
+}
+
+// resolveTarget 把 rels 里的 Target（相对 baseDir 或包内绝对路径）解析为包内路径。
+func (m *docMedia) resolveTarget(target string) string {
+	if m == nil || target == "" {
+		return ""
+	}
+	if strings.HasPrefix(target, "/") {
+		return strings.TrimPrefix(target, "/")
+	}
+	stack := make([]string, 0, 8)
+	for _, seg := range strings.Split(m.baseDir+"/"+target, "/") {
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		default:
+			stack = append(stack, seg)
+		}
+	}
+	return strings.Join(stack, "/")
+}
+
+// smartArtSVG 把 SmartArt（dgm:relIds 的 r:dm）对应的预渲染 drawingN.xml
+// 交给 PPT 的 SmartArt 渲染器输出 SVG data URI。
+func (m *docMedia) smartArtSVG(dmRID, cx, cy string) (string, bool) {
+	if m == nil || dmRID == "" {
+		return "", false
+	}
+	target, ok := m.rels[dmRID]
+	if !ok {
+		return "", false
+	}
+	dataPath := m.resolveTarget(target)
+	if dataPath == "" {
+		return "", false
+	}
+	dir := ""
+	base := dataPath
+	if i := strings.LastIndex(dataPath, "/"); i >= 0 {
+		dir = dataPath[:i+1]
+		base = dataPath[i+1:]
+	}
+	// data1.xml → 同目录 drawing1.xml
+	drawingPath := ""
+	cand := dir + strings.Replace(base, "data", "drawing", 1)
+	if _, ok := m.files[cand]; ok {
+		drawingPath = cand
+	} else {
+		// 回退：同目录下第一个 drawing*.xml（rels 里的 diagramDrawing 目标）
+		for _, tgt := range m.rels {
+			full := m.resolveTarget(tgt)
+			if strings.HasPrefix(full, dir) && strings.Contains(full, "diagrams/drawing") && strings.HasSuffix(full, ".xml") {
+				if _, ok := m.files[full]; ok {
+					drawingPath = full
+					break
+				}
+			}
+		}
+	}
+	if drawingPath == "" {
+		return "", false
+	}
+	fw, _ := strconv.ParseFloat(strings.TrimSpace(cx), 64)
+	fh, _ := strconv.ParseFloat(strings.TrimSpace(cy), 64)
+	if fw <= 0 || fh <= 0 {
+		return "", false
+	}
+	svg, ok := pptx.SmartArtSVG(m.files, drawingPath, int64(fw), int64(fh))
+	if !ok {
+		return "", false
+	}
+	return "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg)), true
 }
 
 // chartSVGDataURI 把 c:chart 关系指向的图表部件渲染为 SVG data URI。
