@@ -310,18 +310,21 @@ func parseDataURI(src string, w, h float64, id *int) *embedImage {
                 return nil
         }
         meta := src[5:comma] // image/png;base64
-        b64 := src[comma+1:]
+        b64 := strings.NewReplacer("\r", "", "\n", "", " ", "", "\t", "").Replace(src[comma+1:])
 
         parts := strings.Split(meta, ";")
-        mime := parts[0] // image/png
+        mime := strings.ToLower(strings.TrimSpace(parts[0])) // image/png
         if !strings.HasPrefix(mime, "image/") {
                 return nil
         }
-        ext := mime[6:]
+        ext := imageExtForMIME(mime)
+        if ext == "" {
+                return nil
+        }
 
         isBase64 := false
         for _, p := range parts[1:] {
-                if p == "base64" {
+                if strings.EqualFold(strings.TrimSpace(p), "base64") {
                         isBase64 = true
                 }
         }
@@ -330,6 +333,10 @@ func parseDataURI(src string, w, h float64, id *int) *embedImage {
         }
 
         data, err := base64.StdEncoding.DecodeString(b64)
+        if err != nil {
+                // 容忍缺少 = 填充的 data URI
+                data, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(b64, "="))
+        }
         if err != nil {
                 return nil
         }
@@ -399,6 +406,61 @@ func pxToEMU(px, defaultValue float64) int {
         return int(px * 914400 / 96)
 }
 
+// imageExtForMIME 把图片 MIME 归一化为合法的文件扩展名。
+// 旧实现直接取 "image/" 后的子类型：image/svg+xml → "svg+xml"，
+// 写入 word/media/image1.svg+xml，重开时按扩展名识别不了图片类型而显示失败。
+func imageExtForMIME(mime string) string {
+        switch strings.ToLower(strings.TrimSpace(mime)) {
+        case "image/jpeg", "image/jpg", "image/pjpeg":
+                return "jpg"
+        case "image/svg+xml":
+                return "svg"
+        case "image/x-emf", "image/emf":
+                return "emf"
+        case "image/x-wmf", "image/wmf":
+                return "wmf"
+        case "image/tiff", "image/x-tiff":
+                return "tiff"
+        case "image/x-icon", "image/vnd.microsoft.icon":
+                return "ico"
+        case "image/png":
+                return "png"
+        case "image/gif":
+                return "gif"
+        case "image/bmp", "image/x-ms-bmp":
+                return "bmp"
+        case "image/webp":
+                return "webp"
+        }
+        if strings.HasPrefix(mime, "image/") {
+                sub := strings.TrimPrefix(mime, "image/")
+                sub = strings.SplitN(sub, ";", 2)[0]
+                sub = strings.SplitN(sub, "+", 2)[0]
+                return sub
+        }
+        return ""
+}
+
+// mimeForImageExt 是 imageExtForMIME 的逆映射，用于 [Content_Types].xml。
+func mimeForImageExt(ext string) string {
+        switch strings.ToLower(ext) {
+        case "jpg", "jpeg":
+                return "image/jpeg"
+        case "svg":
+                return "image/svg+xml"
+        case "emf":
+                return "image/x-emf"
+        case "wmf":
+                return "image/x-wmf"
+        case "tif", "tiff":
+                return "image/tiff"
+        case "ico":
+                return "image/x-icon"
+        default:
+                return "image/" + ext
+        }
+}
+
 // renderContentTypes 渲染 [Content_Types].xml（含图片扩展）
 func renderContentTypes(images []*embedImage, hasFooter, hasHeader, hasComments bool) string {
         var sb strings.Builder
@@ -413,10 +475,7 @@ func renderContentTypes(images []*embedImage, hasFooter, hasHeader, hasComments 
                 exts[im.Ext] = true
         }
         for ext := range exts {
-                mime := "image/" + ext
-                if ext == "jpg" || ext == "jpeg" {
-                        mime = "image/jpeg"
-                }
+                mime := mimeForImageExt(ext)
                 sb.WriteString(fmt.Sprintf(`  <Default Extension="%s" ContentType="%s"/>`+"\n", ext, mime))
         }
         if hasFooter {
@@ -609,11 +668,11 @@ func renderBlock(sb *strings.Builder, b core.Block, images map[string]*embedImag
         case *core.Paragraph:
                 renderParagraph(sb, v, images, contentW)
         case *core.Heading:
-                renderHeading(sb, v)
+                renderHeading(sb, v, images)
         case *core.Table:
                 renderTable(sb, v, images, contentW)
         case *core.BulletList:
-                renderBulletList(sb, v, numIdForStyle(v))
+                renderBulletList(sb, v, numIdForStyle(v), images)
         case *core.CodeBlock:
                 renderCodeBlock(sb, v)
         case *core.Image:
@@ -882,6 +941,10 @@ func renderTableCell(sb *strings.Builder, c *core.TableCell, widthTwips, span in
         } else if len(c.Inline) > 0 {
                 sb.WriteString("<w:p>")
                 for _, in := range c.Inline {
+                        if iim, ok := in.(*core.InlineImage); ok {
+                                renderInlineImage(sb, iim, images)
+                                continue
+                        }
                         renderInline(sb, in, "")
                 }
                 sb.WriteString("</w:p>\n")
@@ -1280,7 +1343,7 @@ func renderInlineTOC(sb *strings.Builder, in core.Inline, runExtra string) {
         renderInline(sb, in, runExtra)
 }
 
-func renderHeading(sb *strings.Builder, h *core.Heading) {
+func renderHeading(sb *strings.Builder, h *core.Heading, images map[string]*embedImage) {
         level := h.Level
         if level < 1 {
                 level = 1
@@ -1300,6 +1363,10 @@ func renderHeading(sb *strings.Builder, h *core.Heading) {
         sb.WriteString(`</w:pPr>`)
         runExtra := runSpacingXML(h.Props)
         for _, in := range h.Inline {
+                if iim, ok := in.(*core.InlineImage); ok {
+                        renderInlineImage(sb, iim, images)
+                        continue
+                }
                 renderInline(sb, in, runExtra)
         }
         sb.WriteString("</w:p>\n")
@@ -1451,7 +1518,7 @@ func renderTextbox(sb *strings.Builder, tb *core.Textbox, images map[string]*emb
         sb.WriteString(`</w:pict></w:r></w:p>` + "\n")
 }
 
-func renderBulletList(sb *strings.Builder, l *core.BulletList, numID int) {
+func renderBulletList(sb *strings.Builder, l *core.BulletList, numID int, images map[string]*embedImage) {
         for _, item := range l.Items {
                 sb.WriteString("<w:p>")
                 sb.WriteString(`<w:pPr><w:pStyle w:val="ListParagraph"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="`)
@@ -1460,6 +1527,10 @@ func renderBulletList(sb *strings.Builder, l *core.BulletList, numID int) {
                 for _, b := range item {
                         if p, ok := b.(*core.Paragraph); ok {
                                 for _, in := range p.Inline {
+                                        if iim, ok := in.(*core.InlineImage); ok {
+                                                renderInlineImage(sb, iim, images)
+                                                continue
+                                        }
                                         renderInline(sb, in, runSpacingXML(p.Props))
                                 }
                         }

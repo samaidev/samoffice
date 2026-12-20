@@ -1026,6 +1026,14 @@ func mediaMime(path string) string {
 		return "image/webp"
 	case strings.HasSuffix(lower, ".tiff"), strings.HasSuffix(lower, ".tif"):
 		return "image/tiff"
+	case strings.HasSuffix(lower, ".svg"):
+		return "image/svg+xml"
+	case strings.HasSuffix(lower, ".emf"):
+		return "image/x-emf"
+	case strings.HasSuffix(lower, ".wmf"):
+		return "image/x-wmf"
+	case strings.HasSuffix(lower, ".ico"):
+		return "image/x-icon"
 	default:
 		return "application/octet-stream"
 	}

@@ -3572,6 +3572,8 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
     if (curProtect) (out as any).protect = curProtect
     const curMeta = (documentRef.current as any)?.meta
     if (curMeta) (out as any).meta = curMeta
+    // 透传页面设置（纸张/方向/页边距/分栏），否则改页码后保存会丢 sectPr
+    ;(out as any).pageSetup = pageSetupRef.current
     lastEmittedRef.current = out // 标记为自身 emit，避免同步 effect 误触发重建
     onChangeRef.current(out)
   }

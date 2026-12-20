@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -661,17 +662,65 @@ func (a *App) SaveFileDialog(defaultName, format string) (string, error) {
 	return result, nil
 }
 
+// writeFileAtomic 先写同目录临时文件再原子替换目标文件。
+// 旧实现直接 os.WriteFile 覆盖原文件：写入中途崩溃/断电/应用被关闭时
+// 原文件会被截断成 0 字节或半个文件，文档和图片永久损坏。
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		// Windows 上 os.Rename 不能覆盖已存在的目标文件
+		if goruntime.GOOS == "windows" {
+			_ = os.Remove(path)
+			if err2 := os.Rename(tmpName, path); err2 == nil {
+				return nil
+			}
+		}
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
 // WriteDocument 把 UDM 文档渲染为指定格式并写入磁盘。
 // format 支持: docx / doc / wps / pdf。若 path 缺少扩展名会自动补全。
 func (a *App) WriteDocument(path, format string, document core.Document) error {
+	// 空文档保护：渲染器异常返回空字节时不覆盖原文件
 	data, ext, err := api.RenderToBytes(&document, format)
 	if err != nil {
 		return err
 	}
+	if len(data) == 0 {
+		return fmt.Errorf("render produced empty %s data", format)
+	}
 	if !strings.EqualFold(filepath.Ext(path), ext) {
 		path = path + ext
 	}
-	return os.WriteFile(path, data, 0644)
+	return writeFileAtomic(path, data)
 }
 
 // === Excel 原生读写（保留格式：值/字体/填充/边框/对齐/合并） ===
@@ -690,7 +739,7 @@ func (a *App) WriteXLSX(path, jsonStr string) error {
 // 用于"保存"当前 Markdown/HTML 选项卡的文件，保留原文而非重新渲染。
 func (a *App) WriteTextFile(path, content string) error {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
-	return os.WriteFile(path, []byte(content), 0644)
+	return writeFileAtomic(path, []byte(content))
 }
 
 // WritePPTX 把前端传来的幻灯片 JSON 写成真正的 .pptx（自研 OOXML 写入器）。

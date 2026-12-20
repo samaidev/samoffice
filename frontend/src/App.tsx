@@ -25,7 +25,7 @@ import { decideOpen } from './lib/openroute'
 type Tab = 'document' | 'spreadsheet' | 'slide' | 'markdown' | 'html' | 'pdf' | 'about'
 
 // 应用版本号（底部状态栏展示；发版时同步更新）
-const APP_VERSION = 'v0.8.42'
+const APP_VERSION = 'v0.8.43'
 // [err-report-v2] 暴露版本给 window —— index.html 的崩溃覆盖层报送时读取
 ;(window as any).samofficeVersion = APP_VERSION
 
@@ -209,6 +209,8 @@ ${t('sample.md.more')}
 
   const [backend, setBackend] = useState<Backend | null>(null)
   const [doc, setDoc] = useState<Document>(emptyDoc)
+  // 同步保存最新文档：避免保存按钮在 React 状态回流前读到旧 doc（丢最近编辑/图片）
+  const latestDocRef = useRef<Document>(emptyDoc)
   const [spellErrors, setSpellErrors] = useState<SpellError[]>([])
   // round24 拼写检查改造：默认【不加载词典、不检查拼写】。仅在用户于审阅页点击
   // "拼写检查"按钮时经 runManualSpellCheck 手动触发（期间 spellChecking 驱动按钮
@@ -354,6 +356,7 @@ ${t('sample.md.more')}
   })
   // 把窗口快照写回顶层编辑状态（切换到该窗口时恢复）
   const applyWindow = (w: OpenWindow) => {
+    latestDocRef.current = w.doc ?? emptyDoc
     setDoc(w.doc ?? emptyDoc)
     setMdContent(w.md ?? sampleMd)
     setHtmlContent(w.html ?? '')
@@ -572,6 +575,7 @@ ${t('sample.md.more')}
   }
 
   const handleDocChange = (d: Document) => {
+    latestDocRef.current = d
     setDoc(d)
     // round24：编辑使拼写检查结果失效 —— 装饰在文档变化时已清（spellPlugin），
     // 这里同步清空错误列表，审阅按钮回到"拼写检查"待触发态。
@@ -1514,6 +1518,7 @@ ${t('sample.md.more')}
   ) => {
     if (!backend) return
     setMenuOpen(false)
+    const saveDoc = latestDocRef.current
 
     // 保存成功后同步当前窗口标签的路径与文件名，并把当前内容记为新的"已保存"基线
     // （导出 PDF 不算保存原文档，故那条分支不调用本函数）
@@ -1683,7 +1688,7 @@ ${t('sample.md.more')}
     setLoading(true)
     showToast(t('app.saving'))
     try {
-      await backend.writeDocument(target, fmt, doc)
+      await backend.writeDocument(target, fmt, saveDoc)
       // 导出 PDF 不改变文档本体的"已保存"状态，也不应改写标签路径
       if (fmt !== 'pdf') syncActivePath(target)
       const name = target.split(/[\\/]/).pop() || target
@@ -1836,10 +1841,13 @@ ${t('sample.md.more')}
       const reader = new FileReader()
       reader.onload = () => {
         const dataUri = reader.result as string
-        setDoc((d) => ({
-          ...d,
-          blocks: [...d.blocks, { src: dataUri, width: 400, height: 300, alt: file.name } as any]
-        }))
+        const base = latestDocRef.current
+        const next = {
+          ...base,
+          blocks: [...base.blocks, { src: dataUri, width: 400, height: 300, alt: file.name } as any]
+        } as Document
+        latestDocRef.current = next
+        setDoc(next)
         showToast(t('app.imageInserted', { name: file.name }))
       }
       reader.readAsDataURL(file)
