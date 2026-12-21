@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { createBackend } from './services/backend'
 import { downloadBlob } from './services/wasmBackend'
-import { loadRecentFiles, recordRecentFile } from './services/recentFiles'
+import { loadRecentFiles, recordRecentFile, removeRecentFile } from './services/recentFiles'
 import type { Backend, Document, SpellError } from './types/udm'
 import type { SlideData } from './lib/openroute'
 import { DocumentEditor } from './editors/document/DocumentEditor'
@@ -25,7 +25,7 @@ import { decideOpen } from './lib/openroute'
 type Tab = 'document' | 'spreadsheet' | 'slide' | 'markdown' | 'html' | 'pdf' | 'about'
 
 // 应用版本号（底部状态栏展示；发版时同步更新）
-const APP_VERSION = 'v0.8.45'
+const APP_VERSION = 'v0.8.46'
 // [err-report-v2] 暴露版本给 window —— index.html 的崩溃覆盖层报送时读取
 ;(window as any).samofficeVersion = APP_VERSION
 
@@ -697,6 +697,7 @@ ${t('sample.md.more')}
   const [loading, setLoading] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [filesOpen, setFilesOpen] = useState(false)
+  const [, setRecentRev] = useState(0)
   const [isMobile, setIsMobile] = useState(false)
   const [spellPanelOpen, setSpellPanelOpen] = useState(false)
   const [apiDialogOpen, setApiDialogOpen] = useState(false)
@@ -1118,6 +1119,20 @@ ${t('sample.md.more')}
     }
   }, [])
 
+  // 从最近打开列表点击：先确认文件还在，不存在则移除该条记录，不再尝试打开
+  const openRecentFile = async (path: string) => {
+    const app: any = (window as any).go?.main?.App
+    try {
+      if (app && typeof app.FileExists === 'function' && !(await app.FileExists(path))) {
+        removeRecentFile(path)
+        setRecentRev(r => r + 1)
+        showToast(t('app.recentMissing', { name: path.split(/[\\/]/).pop() || path }))
+        return
+      }
+    } catch { /* 检查失败时按原流程尝试打开 */ }
+    void openViaApp(path)
+  }
+
   // 由单实例事件(onSecondInstance)调用：在当前窗口中打开文件，不新建窗口。
   // 直接复用统一的 openResult 处理各类型文件（docx/xlsx/pdf/md/html），后端已负责最大化窗口。
   const openViaApp = async (path: string) => {
@@ -1148,7 +1163,13 @@ ${t('sample.md.more')}
       try { app.SetCurrentFilePath?.(path) } catch {}
     } catch (e: any) {
       console.error('open via app failed', e)
-      showToast(t('app.openFailed', { msg: (e?.message || String(e)) + '  (' + path + ')' }))
+      const msg = e?.message || String(e)
+      // 文件已不存在（被移动/删除）：顺手从最近打开列表清掉
+      if (/no such file|cannot find the file|does not exist|not found|找不到|不存在/i.test(msg)) {
+        removeRecentFile(path)
+        setRecentRev(r => r + 1)
+      }
+      showToast(t('app.openFailed', { msg: msg + '  (' + path + ')' }))
     } finally {
       setLoading(false)
     }
@@ -1953,7 +1974,7 @@ ${t('sample.md.more')}
   if (recentFiles.length > 0) {
     fileItems.push({ icon: '🕐', label: t('app.recentFiles') || 'Recent Files', onClick: () => {}, shortcut: '' })
     recentFiles.slice(0, 5).forEach((f, i) => {
-      fileItems.push({ icon: '  ' + (i+1) + '.', label: f.name, onClick: () => { void openViaApp(f.path) } })
+      fileItems.push({ icon: '  ' + (i+1) + '.', label: f.name, onClick: () => { void openRecentFile(f.path) } })
     })
   }
 

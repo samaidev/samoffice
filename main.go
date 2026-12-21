@@ -432,6 +432,16 @@ func (a *App) OpenFile(path string) (map[string]any, error) {
 	return res, nil
 }
 
+// FileExists 判断路径当前是否存在（用于最近打开列表清理失效条目）
+func (a *App) FileExists(path string) bool {
+	path = normalizePath(path)
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
 // SpellCheck 拼写检查。词典按需加载：仅当用户在审阅页手动触发（前端调用本方法）
 // 时才加载内置词典 —— 默认启动不加载、不检查。
 func (a *App) SpellCheck(text, lang string) []dict.SpellError {

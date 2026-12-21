@@ -180,6 +180,7 @@ const dict: Record<string, { en: string; zh: string }> = {
   'app.opening': { en: 'Opening {name}...', zh: '正在打开 {name}...' },
   'app.opened': { en: 'Opened {name}', zh: '已打开 {name}' },
   'app.openFailed': { en: 'Open failed: {msg}', zh: '打开失败: {msg}' },
+  'app.recentMissing': { en: '{name} not found, removed from recent files', zh: '{name} 文件不存在，已从最近打开列表移除' },
   'app.dropToOpen': { en: 'Drop files to open', zh: '拖放文件以打开' },
   'app.exporting': { en: 'Exporting {format}...', zh: '导出 {format} 中...' },
   'app.exported': { en: 'Exported {format}', zh: '已导出 {format}' },

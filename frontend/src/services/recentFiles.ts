@@ -37,3 +37,10 @@ export function recordRecentFile(target: string): void {
     localStorage.setItem(KEY, JSON.stringify(filtered.slice(0, MAX)))
   } catch { /* localStorage 不可用时静默 */ }
 }
+
+/** 从最近打开列表移除一条记录（点击时发现文件已不存在） */
+export function removeRecentFile(target: string): void {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(loadRecentFiles().filter(r => r.path !== target)))
+  } catch { /* localStorage 不可用时静默 */ }
+}
