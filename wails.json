@@ -14,7 +14,7 @@
   },
   "info": {
     "productName": "SamOffice",
-    "productVersion": "0.8.47",
+    "productVersion": "0.8.48",
     "copyright": "Copyright © 2026 samai.cc",
     "comments": "Cross-platform office suite built with Go + Web"
   }

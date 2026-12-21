@@ -25,7 +25,7 @@ import { decideOpen } from './lib/openroute'
 type Tab = 'document' | 'spreadsheet' | 'slide' | 'markdown' | 'html' | 'pdf' | 'about'
 
 // 应用版本号（底部状态栏展示；发版时同步更新）
-const APP_VERSION = 'v0.8.47'
+const APP_VERSION = 'v0.8.48'
 // [err-report-v2] 暴露版本给 window —— index.html 的崩溃覆盖层报送时读取
 ;(window as any).samofficeVersion = APP_VERSION
 
@@ -2734,7 +2734,6 @@ ${t('sample.md.more')}
               />
               <span className="opacity-70" style={{ fontSize: '10px' }}>%</span>
               <button onClick={() => setZ(z + 10)} className="px-1.5 py-0.5 rounded hover:bg-white/15 transition-colors" title={t('app.zoomIn') || '放大 (Ctrl+=)'} style={{ minWidth: 20 }}>+</button>
-              <button onClick={() => setZ(100)} className="px-1.5 py-0.5 rounded hover:bg-white/15 transition-colors opacity-80" style={{ fontSize: '10px' }}>100%</button>
             </div>
           )
         })()}

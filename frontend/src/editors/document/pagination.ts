@@ -63,13 +63,11 @@ export function createPaginationPlugin(
   // 排完按脚注引用的实际页码重新测量，预留表变化则下一帧再排一次（有界 4 轮）。
   // 预留表 = page -> 脚注区高度（px，含分隔线/内边距/行高）。
   let fnReserve = new Map<number, number>()
-  let fnReserveSig = ''
   let fnRounds = 0
   let fnDocSize = -1
-  let fnRecentSigs: string[] = []
-  // 脚注预留收敛锁定：同一布局键（文档+页面几何）内锁定后不再反复迭代（旧实现在
-  // 回环处重置轮次 → 无休止重排/重派发装饰/反复校验，大文档打开卡死数秒）
-  let fnLockKey = ''
+  // 脚注预留收敛状态：预留表只增不减（按页取最大值），避免回环时丢预留；
+  // 同一布局键内限制轮次，防止长文档打开时反复重排
+  let fnLayoutKeyPrev = ''
   // 空闲自愈唤醒钩子（由 view() 注册；重算完成/文档变化时重置节拍）
   let healKick: (() => void) | null = null
   // 标记：本事务仅改不影响版式的节点 attrs（如目录页码回填），跳过重分页
@@ -1003,37 +1001,29 @@ export function createPaginationPlugin(
         }
         const nextReserve = new Map<number, number>()
         for (const [pg, items] of byPage) nextReserve.set(pg, measureFnArea(items))
-        const mapSig = (mp: Map<number, number>) => [...mp.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([p, h]) => p + ':' + Math.round(h))
-          .join(',')
-        const nextSig = mapSig(nextReserve)
-        // 同一布局键（文档+页面几何）内收敛后锁定：不再反复迭代预留表
+        // 同一布局键（文档+页面几何）内收敛：预留表逐页只增不减（单调合并）。
+        // 旧实现直接替换预留表，脚注在相邻页摆动时会丢掉原页预留，最终正文压住脚注；
+        // 合并后每页预留始终覆盖曾落过的脚注高度，最多多留一点页底空白。
         const fnLayoutKey = fnDocNow + '|' + metricsSig + '|' + K
-        if (fnLockKey && fnLockKey !== fnLayoutKey) fnLockKey = ''
-        if (fnLockKey !== fnLayoutKey) {
-          if (nextSig !== fnReserveSig) {
-            fnReserve = nextReserve
-            fnReserveSig = nextSig
-            const fnMaxRounds = 2
-            if (fnRecentSigs.includes(nextSig) || fnRounds >= fnMaxRounds) {
-              // 回环/轮次上限：接受当前预留表并锁定，按该表再排最后一轮后不再迭代
-              fnRecentSigs = []
-              fnRounds = 0
-              fnLockKey = fnLayoutKey
-            } else {
-              fnRecentSigs.push(nextSig)
-              if (fnRecentSigs.length > 6) fnRecentSigs.shift()
-              fnRounds++
-            }
-            // 预留表变化：先按新表重排（不派发装饰/不重绘纸页/不跑校验轮），
-            // 收敛或锁定后再一次性派发（旧实现每轮都完整派发+校验+React 重绘）
-            schedule(view)
-            return
-          }
+        if (fnLayoutKeyPrev !== fnLayoutKey) {
+          fnLayoutKeyPrev = fnLayoutKey
+          fnRounds = 0
         }
-        fnRounds = 0
-        fnRecentSigs = []
+        let fnGrown = false
+        const fnMerged = new Map(fnReserve)
+        for (const [pg, h] of nextReserve) {
+          const cur = fnMerged.get(pg) || 0
+          if (h > cur + 0.5) { fnMerged.set(pg, h); fnGrown = true }
+        }
+        if (fnGrown && fnRounds < 8) {
+          fnReserve = fnMerged
+          fnRounds++
+          // 预留表变化：先按新表重排（不派发装饰/不重绘纸页/不跑校验轮），
+          // 收敛后再一次性派发（旧实现每轮都完整派发+校验+React 重绘）
+          schedule(view)
+          return
+        }
+        if (!fnGrown) fnRounds = 0
       }
 
       // 总页数：由“真实内容最大坐标”映射，而非仅看块页码 ——
