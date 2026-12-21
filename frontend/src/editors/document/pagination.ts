@@ -67,6 +67,13 @@ export function createPaginationPlugin(
   let fnRounds = 0
   let fnDocSize = -1
   let fnRecentSigs: string[] = []
+  // 脚注预留收敛锁定：同一布局键（文档+页面几何）内锁定后不再反复迭代（旧实现在
+  // 回环处重置轮次 → 无休止重排/重派发装饰/反复校验，大文档打开卡死数秒）
+  let fnLockKey = ''
+  // 空闲自愈唤醒钩子（由 view() 注册；重算完成/文档变化时重置节拍）
+  let healKick: (() => void) | null = null
+  // 标记：本事务仅改不影响版式的节点 attrs（如目录页码回填），跳过重分页
+  let skipNextDocRecompute = false
   const fnMeasureCache = new Map<string, number>()
   // round45 震荡抑制状态：分页结果在两个布局间永久翻转（A→B→A→…）时，
   // dispatch ↔ 重算闭环永不收敛（用户报告：打开大文档卡死/打不开 + 图片跳动）。
@@ -362,7 +369,7 @@ export function createPaginationPlugin(
       // 坐标统一到“正文内容盒坐标系”（offsetTop 体系，已不含 editor 的 marginTop padding）。
       // 因此第 n 页内容区顶 = n*pageStep（不再额外加 marginTop），断点判定直接与此比较。
       const pageTopOf = (n: number) => n * pageStep
-      const blockTopY = (el: HTMLElement) => {
+      const blockTopY = (() => {
         // 块顶相对编辑器内容的连续坐标（不含任何断页 margin）。
         // 用 getBoundingClientRect 差值而非 offsetParent 链累加 offsetTop：
         // CSS filter / transform / contain 等属性会改变子元素的 offsetParent，
@@ -370,9 +377,14 @@ export function createPaginationPlugin(
         // 表现为“切换护眼模式/标尺后分页和行距完全不同”。
         // rect 返回的是视觉（缩放后）像素，除以 zoom 归一化为布局像素，
         // 与 pageTopOf/pageStep 的布局坐标系一致。
+        // 性能：dom 顶在首次测量时读一次缓存（旧实现每块都再读一次 dom 矩形）。
         const z = m.zoom > 0 ? m.zoom : 1
-        return (el.getBoundingClientRect().top - dom.getBoundingClientRect().top) / z
-      }
+        let domTop: number | null = null
+        return (el: HTMLElement) => {
+          if (domTop === null) domTop = dom.getBoundingClientRect().top
+          return (el.getBoundingClientRect().top - domTop) / z
+        }
+      })()
       const blockIndexOf = (pos: number) => {
         for (let k = 0; k < K; k++) {
           if (pos >= froms[k] && pos < froms[k] + nodes[k].nodeSize) return k
@@ -397,7 +409,9 @@ export function createPaginationPlugin(
       dom.classList.add('pg-measuring')
 
       // 每个顶级块顶部的“自然连续坐标”（相对编辑器内容，不含断页 margin）。
+      // 性能：块高一次量好缓存（旧实现主循环里每块多次 offsetHeight 读取）。
       const cumTop: number[] = children.map((el) => blockTopY(el))
+      const blockHeights: number[] = children.map((el) => el.offsetHeight)
 
       // 子块几何：table → tbody>tr；list → li。相对块顶的像素（布局像素）。
       // 在 pg-measuring（断点 margin/top 已剔除）下测量，得到纯自然坐标。
@@ -527,7 +541,7 @@ export function createPaginationPlugin(
         const nm = nodes[k].type.name
         // 隐藏的 footnote_section（display:none）虽含脚注文本，但不是正文可见内容，
         // 不能当作"最后一个有文字块"（否则其前的尾部空段落全部失去豁免）。
-        if (nm === 'footnote_section' && children[k].offsetHeight <= 0) continue
+        if (nm === 'footnote_section' && blockHeights[k] <= 0) continue
         // 显式分页符是作者意图的页界，等同内容锚点：其后的空段落才是"尾部"。
         if (nm === 'page_break') { lastTextIdx = k; break }
         if ((nodes[k].textContent || '').trim().length > 0) { lastTextIdx = k; break }
@@ -539,7 +553,7 @@ export function createPaginationPlugin(
         if (nm === 'page_break') break
         if (rowSplittable(nm) || splittable(nm) || nm === 'paragraph' || nm === 'footnote_section') {
           // 隐藏的 footnote_section 零高不可见，豁免不占名额
-          if (nm === 'footnote_section' && children[k].offsetHeight <= 0) { tailTextless.add(k); continue }
+          if (nm === 'footnote_section' && blockHeights[k] <= 0) { tailTextless.add(k); continue }
           if (exemptCount >= TAIL_EXEMPT_MAX) break
           tailTextless.add(k)
           exemptCount++
@@ -554,7 +568,7 @@ export function createPaginationPlugin(
         const keepLinesK = !!(nodes[k].attrs && (nodes[k].attrs as any).keepLines)
         let blockTop = cumTop[k] + runningShift
         const blockNat = cumTop[k]
-        const blockH = children[k].offsetHeight
+        const blockH = blockHeights[k]
         let blockPageNo = pageOf(blockTop)
         // 该块“被推下后”的实际顶部坐标（含已计算的断点 margin，用于底部累计）
         let actualTop = blockTop
@@ -570,12 +584,12 @@ export function createPaginationPlugin(
           name !== 'page_break' && !forceBreak &&
           !tailTextless.has(k - 1) && !tailTextless.has(k) &&
           !blockBreaks.has(froms[k - 1]) &&
-          children[k - 1].offsetHeight > 0 &&
+          blockHeights[k - 1] > 0 &&
           pageOf(actualTops[k - 1]) === blockPage[k - 1]
         ) {
           // 本块首个可见片段高度：段落/标题取首行，表格/列表取首行/首条目，其余取整块
           let firstTop = cumTop[k] + runningShift
-          let firstH = children[k].offsetHeight
+          let firstH = blockHeights[k]
           if (splittable(name)) {
             const lt = getLineTops(k)
             if (lt.length) firstH = lt[0].height
@@ -591,7 +605,7 @@ export function createPaginationPlugin(
             const mt = Math.max(0, pageTopOf(seamPage) - prevTop)
             if (mt > 0) {
               // 与块级断点一致：Decoration margin 会替换上一块折叠后的自然上边距，需补 natGap
-              const prevNatBottom = k - 1 > 0 ? cumTop[k - 2] + children[k - 2].offsetHeight : 0
+              const prevNatBottom = k - 1 > 0 ? cumTop[k - 2] + blockHeights[k - 2] : 0
               const natGap = Math.max(0, cumTop[k - 1] - prevNatBottom)
               breakMargin.set(pos, mt + natGap)
               blockBreaks.add(pos)
@@ -599,7 +613,7 @@ export function createPaginationPlugin(
               anchorAt(cumTop[k - 1], seamPage)
               actualTops[k - 1] = prevTop + mt
               blockPage[k - 1] = seamPage
-              contentMaxY = Math.max(contentMaxY, prevTop + mt + children[k - 1].offsetHeight)
+              contentMaxY = Math.max(contentMaxY, prevTop + mt + blockHeights[k - 1])
               // 关键（与下段同页推开上一块后）：本块的页顶位移变了，blockTop/
               // blockPageNo 是循环开头用旧 runningShift 算的，必须重算 ——
               // 否则本块的页码/实际顶滞后一个 mt（实测段落少算 284px，
@@ -699,7 +713,7 @@ export function createPaginationPlugin(
                 let gap: number
                 if (si > 0) gap = Math.max(0, subs[si].top - (subs[si - 1].top + subs[si - 1].h))
                 else {
-                  const prevNatBottom = k > 0 ? cumTop[k - 1] + children[k - 1].offsetHeight : 0
+                  const prevNatBottom = k > 0 ? cumTop[k - 1] + blockHeights[k - 1] : 0
                   gap = Math.max(0, cumTop[k] - prevNatBottom) + subs[0].top
                 }
                 rowBreaks.push({ pos: info.pos, size: info.size, mt: inc + gap, isTable: false })
@@ -717,7 +731,7 @@ export function createPaginationPlugin(
           if (isTable && subShift > 0) {
             // 与列表/块级断同口径：margin-bottom 会替换表格自然下边距，
             // 须补上表格后的自然间距 natGap，否则每个断页表格亏 natGap px（累积上浮）。
-            const nextNatGap = k + 1 < K ? Math.max(0, cumTop[k + 1] - (cumTop[k] + children[k].offsetHeight)) : 0
+            const nextNatGap = k + 1 < K ? Math.max(0, cumTop[k + 1] - (cumTop[k] + blockHeights[k])) : 0
             tablePad.set(froms[k], subShift + nextNatGap)
             // 逐格边框归一化：仅在表格真正发生跨页时应用（未跨页表格保持 collapse 视觉）。
             // - 非末列单元格：去 border-right（右侧线由右邻格的 border-left 提供）
@@ -792,7 +806,7 @@ export function createPaginationPlugin(
               // 实际落点比模型高 g（实测 page_break 每个少 16px、表格少 12px），
               // 且每个块级断点累计一次 g，多页文档误差持续增长。
               // g = 块自然顶 - 上一块自然底（纯自然坐标，pg-measuring 下测量，无反馈）。
-              const prevNatBottom = k > 0 ? cumTop[k - 1] + children[k - 1].offsetHeight : 0
+              const prevNatBottom = k > 0 ? cumTop[k - 1] + blockHeights[k - 1] : 0
               const natGap = Math.max(0, cumTop[k] - prevNatBottom)
               breakMargin.set(froms[k], mt + natGap)
               blockBreaks.add(froms[k])
@@ -858,7 +872,7 @@ export function createPaginationPlugin(
               // “首子 margin 逃逸”路径，全额生效；且块级断会替换段落自然
               // 上边距，需按块级断惯例补 natGap（见上方块级断代码注释）。
               if (li === 0) {
-                const prevNatBottom = k > 0 ? cumTop[k - 1] + children[k - 1].offsetHeight : 0
+                const prevNatBottom = k > 0 ? cumTop[k - 1] + blockHeights[k - 1] : 0
                 const natGap = Math.max(0, cumTop[k] - prevNatBottom)
                 if (mt > 0) {
                   breakMargin.set(froms[k], mt + natGap)
@@ -994,23 +1008,32 @@ export function createPaginationPlugin(
           .map(([p, h]) => p + ':' + Math.round(h))
           .join(',')
         const nextSig = mapSig(nextReserve)
-        if (nextSig !== fnReserveSig) {
-          fnReserve = nextReserve
-          fnReserveSig = nextSig
-          if (fnRecentSigs.includes(nextSig) || fnRounds >= 4) {
-            // 回环/轮次上限：接受当前预留表并停止，防止分页无限重排
-            fnRecentSigs = []
-            fnRounds = 0
-          } else {
-            fnRecentSigs.push(nextSig)
-            if (fnRecentSigs.length > 6) fnRecentSigs.shift()
-            fnRounds++
+        // 同一布局键（文档+页面几何）内收敛后锁定：不再反复迭代预留表
+        const fnLayoutKey = fnDocNow + '|' + metricsSig + '|' + K
+        if (fnLockKey && fnLockKey !== fnLayoutKey) fnLockKey = ''
+        if (fnLockKey !== fnLayoutKey) {
+          if (nextSig !== fnReserveSig) {
+            fnReserve = nextReserve
+            fnReserveSig = nextSig
+            const fnMaxRounds = 2
+            if (fnRecentSigs.includes(nextSig) || fnRounds >= fnMaxRounds) {
+              // 回环/轮次上限：接受当前预留表并锁定，按该表再排最后一轮后不再迭代
+              fnRecentSigs = []
+              fnRounds = 0
+              fnLockKey = fnLayoutKey
+            } else {
+              fnRecentSigs.push(nextSig)
+              if (fnRecentSigs.length > 6) fnRecentSigs.shift()
+              fnRounds++
+            }
+            // 预留表变化：先按新表重排（不派发装饰/不重绘纸页/不跑校验轮），
+            // 收敛或锁定后再一次性派发（旧实现每轮都完整派发+校验+React 重绘）
             schedule(view)
+            return
           }
-        } else {
-          fnRounds = 0
-          fnRecentSigs = []
         }
+        fnRounds = 0
+        fnRecentSigs = []
       }
 
       // 总页数：由“真实内容最大坐标”映射，而非仅看块页码 ——
@@ -1024,7 +1047,7 @@ export function createPaginationPlugin(
       // 只补“豁免块自身的自然高度”，不补断页推下量（豁免块本就不产生断点）。
       let tailExtra = 0
       for (const k of tailTextless) {
-        const h = children[k].offsetHeight
+        const h = blockHeights[k]
         if (h > 0) tailExtra += h
       }
       const effectiveMaxY = contentMaxY + tailExtra
@@ -1037,7 +1060,7 @@ export function createPaginationPlugin(
         // round87：零高不可见块（隐藏 footnote_section 等）的块页码不参与总页数 ——
         // 它们的自然位置可能落在很后的页（实测 page 208），但没有任何可见内容，
         // 若计入会把 pageCount 撑大几十页，文末出现大量无内容幽灵纸。
-        if (children[k].offsetHeight <= 0 && !splittable(nodes[k].type.name) && !rowSplittable(nodes[k].type.name)) continue
+        if (blockHeights[k] <= 0 && !splittable(nodes[k].type.name) && !rowSplittable(nodes[k].type.name)) continue
         if (blockPage[k] > maxPage) maxPage = blockPage[k]
       }
       const pageCount = Math.max(pageCountByContent, maxPage + 1)
@@ -1313,6 +1336,8 @@ export function createPaginationPlugin(
           onPages(rects, effectiveMaxY)
         }
         onCount(pageCount)
+        ;(window as any).__pgDoneSig = (window as any).__pgMetricsSig
+        healKick?.()
         // 诊断：把真实坐标 dump 到全局变量，供外部脚本只读读取（不触发 wails bridge）
         // round45：默认关闭 —— 该对象含全部块的明细（长文档每轮 ~20KB 字符串），
         // 且 PAGINATION_DEBUG 落盘 ~/.samoffice/boot.log 曾膨胀到 499MB、拖慢启动。
@@ -1400,6 +1425,8 @@ export function createPaginationPlugin(
         }
       } else {
         onCount(pageCount)
+        ;(window as any).__pgDoneSig = (window as any).__pgMetricsSig
+        healKick?.()
       }
     } catch {
       /* 测量失败不影响编辑 */
@@ -1611,6 +1638,7 @@ export function createPaginationPlugin(
       init: () => DecorationSet.empty,
       apply(tr, old) {
         const meta = tr.getMeta(paginationKey)
+        skipNextDocRecompute = !!tr.getMeta('skipPagination') && meta === undefined
         if (meta !== undefined) return meta as DecorationSet
         return old.map(tr.mapping, tr.doc)
       },
@@ -1621,7 +1649,8 @@ export function createPaginationPlugin(
       },
     },
     view(editorView) {
-      const initHandle = requestAnimationFrame(() => recompute(editorView))
+      // 与外部 __pgRecompute 共用 scheduled 去重：打开首屏只跑一轮分页
+      const initHandle = requestAnimationFrame(() => schedule(editorView))
       // round31（用户报告"文字落在两页之间的空白处"）：
       // recompute 只在 PM 文档事务（view.update）时触发 —— zoom/页边距/
       // 纸张/护眼等变化走 React state（metricsRef 更新），不产生事务。
@@ -1641,11 +1670,12 @@ export function createPaginationPlugin(
       // 1210 块并连带 schedule 整篇重算，是打开后十几秒主线程 saturating 的
       // 元凶之一；退避后稳态探测成本降到原来的 1/8，响应仍在秒级。
       let healDelay = 800
+      let healStable = 0
       let healTimer = 0
       const heal = () => {
-        healTimer = window.setTimeout(heal, healDelay)
+        healTimer = 0
         // round40：拖选进行中不做自愈检查（会 dispatch 装饰事务重置 DOM 选区）
-        if (mouseDownActive) return
+        if (mouseDownActive) { healTimer = window.setTimeout(heal, healDelay); return }
         try {
           const m2 = getMetrics()
           const z2 = m2.zoom > 0 ? m2.zoom : 1
@@ -1668,14 +1698,24 @@ export function createPaginationPlugin(
             if (r > per2 + 0.5 && r < step2 - 0.5) { needFix = true; break }
           }
           if (needFix) {
+            healStable = 0
             verifyPass(editorView, 0)
             healDelay = Math.min(6400, healDelay * 2)
           } else {
-            healDelay = 800
+            healStable++
+            healDelay = Math.min(6400, healDelay * 2)
           }
         } catch { /* ignore */ }
+        // 连续 3 次无需修复即认定布局稳定，停止轮询（不再空转扫描全部块）；
+        // 文档/度量变化时由 recompute 末尾的 healKick 重新唤醒。
+        if (healStable < 3) healTimer = window.setTimeout(heal, healDelay)
       }
-      healTimer = window.setTimeout(heal, healDelay)
+      healKick = () => {
+        healStable = 0
+        healDelay = 800
+        if (healTimer) window.clearTimeout(healTimer)
+        healTimer = window.setTimeout(heal, 120)
+      }
       // round40：手势监听（mousedown 挂起 / mouseup 恢复 + 补一轮重算）
       const disarmGestureWatch = armGestureWatch(editorView)
       return {
@@ -1686,11 +1726,13 @@ export function createPaginationPlugin(
           // 会把 DOM selection 重置（用户反馈"无法跨行跨段选择"根因）。
           // 分页只取决于文档与几何参数，与选区无关。
           if (v.state.doc === prevState.doc) return
+          if (skipNextDocRecompute) { skipNextDocRecompute = false; return }
           schedule(v)
         },
         destroy: () => {
           cancelAnimationFrame(initHandle)
           window.clearTimeout(healTimer)
+          healKick = null
           disarmGestureWatch()
           delete (window as any).__pgRecompute
         },

@@ -2633,24 +2633,43 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // +2 bad=9）。改用 pagination plugin 暴露的 __pgRecompute 钩子
   // 直接 schedule（rAF 内重算并按需 dispatch 新装饰），双保险保留
   // 原空事务（触发其他监听 forcePaginate 的逻辑）。
+  const pgRecompTimerRef = useRef(0)
+  const pgRecompRafRef = useRef(0)
+  const pgMetricsSigRef = useRef('')
+  const lastPgZoomRef = useRef('')
   useEffect(() => {
     // 多页预览浮层下编辑区被遮住：跳过重分页（缩小/放大只改浮层缩放，
     // 大文档每次重分页要数秒）；返回编辑视图时 viewMode 变化会补一次重算
     if (viewMode === 'pages') return
     const v = viewRef.current
     if (!v) return
-    const id = requestAnimationFrame(() => {
-      v.dispatch(v.state.tr.setMeta('forcePaginate', true).setMeta('addToHistory', false))
+    // 性能：打开文档时纸张/页边距/缩放多个状态会先后落定，旧实现每次 effect
+    // 触发两帧 rAF 重算（大文档重复全量分页 + 校验 + DOM 更新多次，首屏卡数秒）。
+    // 改为按「有效度量签名」去重 + 定时器合并：同一组度量只重算一次；
+    // 仅 zoom 真正变化时保留第二帧补算（亚像素竞态）。
+    const sig = [zoom, pageSize, orientation, docMargins.top, docMargins.bottom, docMargins.left, docMargins.right, pageWidthPx, pageHeightPx, docColumns, whiteSpaceHidden].join('|')
+    if (sig === pgMetricsSigRef.current) return
+    ;(window as any).__pgMetricsSig = sig
+    window.clearTimeout(pgRecompTimerRef.current)
+    cancelAnimationFrame(pgRecompRafRef.current)
+    pgRecompTimerRef.current = window.setTimeout(() => {
+      const vv = viewRef.current
+      if (!vv) return
+      pgMetricsSigRef.current = sig
+      // 分页引擎已用同一组度量排好版：不重复全量重算
+      const doneSig = (window as any).__pgDoneSig
+      if (doneSig && doneSig === sig) return
+      vv.dispatch(vv.state.tr.setMeta('forcePaginate', true).setMeta('addToHistory', false))
       ;(window as any).__pgRecompute?.()
-    })
-    // round31：zoom 切换（尤其缩小回程）存在竞态窗口 —— recompute 读取
-    // metricsRef/DOM 时 React 的 scale 样式与字体 hinting 尚未完全稳定，
-    // 偶发断点集合残留旧 zoom 的 mt（3 次实测 1 次回程 bad=10）。
-    // 第二帧再重算一次，拿到稳态几何（固定两帧，无链式不确定性）。
-    const id2 = requestAnimationFrame(() => requestAnimationFrame(() => {
-      ;(window as any).__pgRecompute?.()
-    }))
-    return () => { cancelAnimationFrame(id); cancelAnimationFrame(id2) }
+      const zNow = String(zoom)
+      if (lastPgZoomRef.current && lastPgZoomRef.current !== zNow) {
+        pgRecompRafRef.current = requestAnimationFrame(() => {
+          ;(window as any).__pgRecompute?.()
+        })
+      }
+      lastPgZoomRef.current = zNow
+    }, 0)
+    return () => { window.clearTimeout(pgRecompTimerRef.current); cancelAnimationFrame(pgRecompRafRef.current) }
   }, [zoom, pageSize, orientation, docMargins, pageWidthPx, pageHeightPx, docColumns, whiteSpaceHidden, viewMode])
 
   // 供 tablePlugins（AutoFit/拖拽）读取缩放比例：getBoundingClientRect 返回视觉像素，
@@ -3631,7 +3650,9 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
       }
       return false
     })
-    if (changed) dispatch(tr)
+    // 目录页码只改 tocLink.page 显示文字，不影响版面：标记跳过重分页
+    // （旧实现每次回填都触发一轮全量分页+校验，大文档打开后连续卡顿数秒）
+    if (changed) dispatch(tr.setMeta('skipPagination', true))
   }
 
   const generateTOC = () => {
