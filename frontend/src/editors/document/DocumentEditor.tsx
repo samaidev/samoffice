@@ -1653,11 +1653,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   const zoomRaw = zoomProp ?? zoomInternal
   const zoom = Number.isFinite(zoomRaw) && zoomRaw >= 20 && zoomRaw <= 300 ? zoomRaw : 100
   const [viewMode, setViewMode] = useState<'edit' | 'pages'>('edit')
-  // 多页预览浮层打开时冻结编辑区缩放：编辑区是数万节点的超大 DOM，
-  // 改 transform 会触发整层重排重绘（大文档数秒卡顿）。返回编辑时再一次性应用。
-  const lastEditZoomRef = useRef(zoom)
-  if (viewMode !== 'pages') lastEditZoomRef.current = zoom
-  const editZoom = viewMode === 'pages' ? lastEditZoomRef.current : zoom
+  const editZoom = zoom
   // 多页预览流的外层占位尺寸（内层用 transform: scale 缩放，只改合成不改布局）
   const flowInnerRef = useRef<HTMLDivElement | null>(null)
   const [flowSize, setFlowSize] = useState({ w: 0, h: 0 })
@@ -1694,12 +1690,10 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
   // 多页视图（对齐 MS Word「多页/一屏 N 页」）：每行页数由显示比例与页面宽度自动决定
   const [viewportW, setViewportW] = useState(0)
   const pagesWrapRef = useRef<HTMLDivElement | null>(null)
-  const autoPagesRef = useRef(false)
-  const manualBackZoomRef = useRef<number | null>(null)
   // 每次进入多页预览都换一个内容缓存键 → PageFlow 只克隆一次文档 DOM，
   // 之后在这个浮层里缩放/滚动都复用同一份内容（大文档不再每次缩放重克隆）
   const [pagesEpoch, setPagesEpoch] = useState(0)
-  const openPages = (auto: boolean) => { autoPagesRef.current = auto; setPagesEpoch(e => e + 1); setViewMode('pages') }
+  const openPages = () => { setPagesEpoch(e => e + 1); setViewMode('pages') }
 
 
   const [inTable, setInTable] = useState(false)
@@ -2293,21 +2287,8 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     window.addEventListener('resize', upd)
     return () => { ro?.disconnect(); window.removeEventListener('resize', upd) }
   }, [])
-  // 缩放变化后清除「手动返回编辑」的抑制标记
-  useEffect(() => {
-    if (manualBackZoomRef.current !== null && manualBackZoomRef.current !== zoom) manualBackZoomRef.current = null
-  }, [zoom])
-  // 右下角百分比/加减号缩放：缩小到一屏能并排放下多页时自动切到多页排布，
-  // 放大到一屏只放得下一页时自动回到编辑视图（对齐 Word「一屏多页」）
-  useEffect(() => {
-    if (viewMode === 'pages') {
-      if (autoPagesRef.current && pagesPerRow <= 1) { autoPagesRef.current = false; setViewMode('edit') }
-      return
-    }
-    if (pagesPerRow >= 2 && window.innerWidth > 900 && !compareTarget && !splitWindow && manualBackZoomRef.current !== zoom) {
-      openPages(true)
-    }
-  }, [pagesPerRow, viewMode, zoom, compareTarget, splitWindow])
+  // 右下角百分比/加减号缩放：缩小后一屏能并排放下多页时，编辑区直接以多页网格排布
+  // （始终保持编辑模式，不切到预览浮层；见下方 mpCols 多页编辑视图）
   // 页面设置持久化：UDM.pageSetup（twips），保存/加载随文档走（此前纸张/页边距/分栏刷新即丢）
   const pageSetupRef = useRef<any>(null)
   pageSetupRef.current = {
@@ -2382,6 +2363,185 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     ? Math.max(...visibleRects.map((r) => bodyTop + r.top + r.height)) + 24
     : pageHeightPx
 
+  // ── 多页编辑视图（保持编辑态） ──
+  // 缩放后一屏能并排放下多页时，编辑区按网格排布纸张卡：光标所在页由真实
+  // ProseMirror 编辑器呈现（可继续输入/选择/格式），其余页显示同版式内容快照；
+  // 点击快照页即把编辑窗口切到该页并把光标放到点击位置。全程留在编辑模式。
+  const mpCols = (pagesPerRow >= 2 && !compareTarget && !splitWindow && !whiteSpaceHidden && (typeof window === 'undefined' || window.innerWidth > 900)) ? pagesPerRow : 1
+  const mpColStep = pageWidthPx + PAGE_GAP
+  const mpRowStep = pageHeightPx + PAGE_GAP
+  const mpRows = Math.max(1, Math.ceil(Math.max(1, visibleRects.length) / mpCols))
+  const mpGridW = mpCols > 1 ? mpCols * pageWidthPx + (mpCols - 1) * PAGE_GAP : pageWidthPx
+  const mpGridH = mpCols > 1 ? mpRows * pageHeightPx + (mpRows - 1) * PAGE_GAP : pageHeightPx
+  const [mpActive, setMpActive] = useState(0)
+  const [mpRev, setMpRev] = useState(0)
+  const [mpMounted, setMpMounted] = useState<number[]>([])
+  const [mpSlices, setMpSlices] = useState<Record<number, string>>({})
+  const mpSlicesRef = useRef<Record<number, string>>({})
+  mpSlicesRef.current = mpSlices
+  const mpActiveRef = useRef(0)
+  mpActiveRef.current = mpActive
+  const mpPendingClickRef = useRef<{ x: number; y: number; i: number } | null>(null)
+  const mpWindowRef = useRef<HTMLDivElement | null>(null)
+  const mpSyncRafRef = useRef(0)
+  const mpColsRef = useRef(mpCols); mpColsRef.current = mpCols
+  const zoomRef = useRef(zoom); zoomRef.current = zoom
+  const visibleRectsRef = useRef(visibleRects); visibleRectsRef.current = visibleRects
+  const mpBlocksRef = useRef<{ el: HTMLElement; t: number; b: number; l: number; w: number }[]>([])
+  const mpSliceSigRef = useRef('')
+  const mpSyncActiveRef = useRef<() => void>(() => {})
+  const mpSyncActive = () => {
+    if (mpColsRef.current < 2) return
+    const v = viewRef.current, host = editorRef.current
+    if (!v || !host) return
+    try {
+      const sel = v.state.selection as any
+      let c: { top: number } | null = null
+      try { c = v.coordsAtPos(sel.head != null ? sel.head : sel.from) } catch { c = null }
+      if (!c) return
+      const hr = host.getBoundingClientRect()
+      const y = (c.top - hr.top) / (zoomRef.current / 100)
+      const rects = visibleRectsRef.current
+      if (!rects.length) return
+      let idx = 0
+      for (let i = 0; i < rects.length; i++) {
+        if (y >= rects[i].top - 2) idx = i
+        if (y >= rects[i].top - 2 && y < rects[i].top + rects[i].height + 2) { idx = i; break }
+      }
+      setMpActive(prev => (prev === idx ? prev : idx))
+    } catch { /* ignore */ }
+  }
+  mpSyncActiveRef.current = mpSyncActive
+  const prevMpColsRef = useRef(mpCols)
+  useEffect(() => {
+    if (mpCols >= 2 && prevMpColsRef.current < 2) {
+      if (viewRef.current) { try { mpSyncActiveRef.current() } catch { /* ignore */ } }
+    }
+    prevMpColsRef.current = mpCols
+  }, [mpCols])
+  useEffect(() => {
+    if (mpCols < 2) return
+    if (mpActive >= visibleRects.length) setMpActive(Math.max(0, visibleRects.length - 1))
+  }, [mpCols, visibleRects.length, mpActive])
+  useEffect(() => {
+    if (mpCols >= 2) { try { mpSyncActiveRef.current() } catch { /* ignore */ } }
+  }, [pageRects, mpCols])
+  const onMpCloneMouseDown = (e: any, i: number) => {
+    if (e.button !== 0 || i === mpActive) return
+    e.preventDefault()
+    mpPendingClickRef.current = { x: e.clientX, y: e.clientY, i }
+    setMpActive(i)
+  }
+  // 当前编辑页窗口若滚出视口则滚回可见；点击快照页切换后把光标放到点击位置
+  useLayoutEffect(() => {
+    if (mpCols < 2) return
+    const w = mpWindowRef.current, sc = leftScrollRef.current
+    if (w && sc) {
+      const wr = w.getBoundingClientRect(), sr = sc.getBoundingClientRect()
+      if (wr.top < sr.top + 4) sc.scrollTop += wr.top - sr.top - 12
+      else if (wr.bottom > sr.bottom - 4) sc.scrollTop += wr.bottom - sr.bottom + 12
+    }
+    const pc = mpPendingClickRef.current
+    if (pc && pc.i === mpActive) {
+      mpPendingClickRef.current = null
+      requestAnimationFrame(() => {
+        const v = viewRef.current; if (!v) return
+        try {
+          const at = v.posAtCoords({ left: pc.x, top: pc.y })
+          if (at && at.pos != null) {
+            const $pos = v.state.doc.resolve(Math.max(0, Math.min(at.pos, v.state.doc.content.size)))
+            v.dispatch(v.state.tr.setSelection(TextSelection.near($pos)).setMeta('pointer', true).setMeta('app', true))
+          }
+        } catch { /* ignore */ }
+        v.focus()
+      })
+    }
+  }, [mpActive, mpCols])
+  // 多页编辑：只渲染视口附近页的快照（按滚动位置计算，大文档不逐页克隆）
+  useEffect(() => {
+    if (mpCols < 2) { setMpMounted(prev => (prev.length ? [] : prev)); return }
+    const sc = leftScrollRef.current
+    if (!sc) return
+    let raf = 0
+    const upd = () => {
+      raf = 0
+      const pr = pageRef.current; if (!pr) return
+      const sr = sc.getBoundingClientRect(), prr = pr.getBoundingClientRect()
+      const scale = zoomRef.current / 100
+      const prTop = prr.top - sr.top
+      const pad = pageHeightPx * scale * 0.5
+      const next: number[] = []
+      for (let i = 0; i < visibleRectsRef.current.length; i++) {
+        const r = Math.floor(i / mpCols)
+        const top = prTop + r * mpRowStep * scale
+        const bottom = top + pageHeightPx * scale
+        if (bottom > -pad && top < sr.height + pad) next.push(i)
+      }
+      setMpMounted(prev => (prev.length === next.length && prev.every((v, k) => v === next[k]) ? prev : next))
+    }
+    upd()
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(upd) }
+    sc.addEventListener('scroll', onScroll, { passive: true })
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onScroll) : null
+    if (ro) ro.observe(sc)
+    return () => { sc.removeEventListener('scroll', onScroll); if (raf) cancelAnimationFrame(raf); ro?.disconnect() }
+  }, [mpCols, editZoom, visibleRects, mpRowStep, pageHeightPx])
+  // 多页编辑：从实时 .ProseMirror 顶层块按实际版面坐标生成各页快照（分页位移原样保留）
+  useEffect(() => {
+    if (mpCols < 2) { if (Object.keys(mpSlicesRef.current).length) setMpSlices({}); return }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (cancelled) return
+      const host = editorRef.current
+      const src = host?.querySelector('.ProseMirror') as HTMLElement | null
+      if (!host || !src) return
+      const scale = zoomRef.current / 100
+      const sig = [mpRev, pageRects.length, pageRects[0]?.top ?? 0, contentMaxY, docMargins.top, docMargins.right, docMargins.bottom, docMargins.left, pageWidthPx, pageHeightPx, pageSize, orientation].join('|')
+      if (mpSliceSigRef.current !== sig) {
+        const hr = host.getBoundingClientRect()
+        const blocks: { el: HTMLElement; t: number; b: number; l: number; w: number }[] = []
+        for (const c of Array.from(src.children) as HTMLElement[]) {
+          if (!c || c.classList.contains('pg-linebreak') || c.classList.contains('ProseMirror-widget')) continue
+          const r = c.getBoundingClientRect()
+          const w = r.width / scale
+          if (r.height <= 0 && w <= 0) continue
+          blocks.push({ el: c, t: (r.top - hr.top) / scale, b: (r.bottom - hr.top) / scale, l: (r.left - hr.left) / scale, w })
+        }
+        mpBlocksRef.current = blocks
+        mpSliceSigRef.current = sig
+        mpSlicesRef.current = {}
+        setMpSlices({})
+      }
+      const rects = visibleRectsRef.current
+      const prev = mpSlicesRef.current
+      const map: Record<number, string> = {}
+      for (const i of mpMounted) {
+        if (i === mpActive) continue
+        const p = rects[i]; if (!p) continue
+        if (prev[i] !== undefined) { map[i] = prev[i]; continue }
+        let html = ''
+        for (const b of mpBlocksRef.current) {
+          if (b.b <= p.top + 0.5 || b.t >= p.top + p.height - 0.5) continue
+          const el = b.el.cloneNode(true) as HTMLElement
+          el.style.setProperty('position', 'absolute', 'important')
+          el.style.setProperty('left', b.l + 'px', 'important')
+          el.style.setProperty('top', (b.t - p.top) + 'px', 'important')
+          el.style.setProperty('width', b.w + 'px', 'important')
+          el.style.setProperty('margin', '0', 'important')
+          html += el.outerHTML
+        }
+        map[i] = html
+      }
+      mpSlicesRef.current = map
+      setMpSlices(prevMap => {
+        const keys = Object.keys(map)
+        if (keys.length === Object.keys(prevMap).length && keys.every(k => prevMap[Number(k)] === map[Number(k)])) return prevMap
+        return map
+      })
+    }, mpRev ? 220 : 0)
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [mpCols, mpActive, mpMounted, mpRev, pageRects, contentMaxY, docMargins, pageWidthPx, pageHeightPx, pageSize, orientation])
+
   // round35：批注布局触发（数据/交互/几何变化跑一帧；滚动 rAF 节流）。
   // 定义在全部依赖变量声明之后（zoom/pageRects/whiteSpaceHidden/docMargins 等）。
   useEffect(() => {
@@ -2448,6 +2608,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     const pr = pageRef.current
     const er = editorRef.current
     if (!pr || !er) return
+    if (mpCols > 1) return
     const measureTop = () => {
       const a = pr.getBoundingClientRect()
       const b = er.getBoundingClientRect()
@@ -2460,7 +2621,7 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
     }
     const id = requestAnimationFrame(measureTop)
     return () => cancelAnimationFrame(id)
-  }, [document, zoom, pageSize, orientation, pageWidthPx, pageHeightPx, docMargins, showRuler, docHeader, docColumns])
+  }, [document, zoom, pageSize, orientation, pageWidthPx, pageHeightPx, docMargins, showRuler, docHeader, docColumns, mpCols])
 
   // 边距 / 缩放 / 分栏等影响分页的布局变化后，强制重新计算分页
   // whiteSpaceHidden（页间空白收起/展开）改变页步长，同样需要重分页
@@ -2862,6 +3023,11 @@ export function DocumentEditor({ document, spellErrors = [], onChange, onManualS
           tr = tr.setSelection(prevSel)
         }
         const ns = view.state.apply(tr); view.updateState(ns)
+        // 多页编辑：文档变化刷新快照页；选区变化同步「当前编辑页」
+        if (tr.docChanged) setMpRev(r => r + 1)
+        if (mpColsRef.current >= 2 && !mpSyncRafRef.current) {
+          mpSyncRafRef.current = requestAnimationFrame(() => { mpSyncRafRef.current = 0; mpSyncActiveRef.current() })
+        }
         // 只有真正改动了文档内容才向外 emit。
         // 拼写检查装饰、选区变化等事务 docChanged=false，若也走 emit，
         // 会用 proseMirrorToUDM 的裸输出（只含 meta/blocks）覆盖 App 的 doc，
@@ -5451,7 +5617,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             } catch { /* 选区快照失败不阻塞打印 */ }
             setPrintSelectionHTML(html)
             setPrintDialogOpen(true)
-          }} data-testid="word-print-btn" /><RibbonButton icon="📄" label={t('view.multiPagePreview')} onClick={() => openPages(false)} data-testid="word-pages-btn" title={t('view.multiPagePreview')} /></RibbonGroup>
+          }} data-testid="word-print-btn" /><RibbonButton icon="📄" label={t('view.multiPagePreview')} onClick={() => openPages()} data-testid="word-pages-btn" title={t('view.multiPagePreview')} /></RibbonGroup>
         </>)}
       </div>
       )}
@@ -5727,6 +5893,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
         ref={pageRef}
         className="mx-auto animate-fade-in"
         onDoubleClick={(e: any) => {
+          if (mpCols > 1) return
           // 页间空白双击合并/分隔（对齐 MS Word）：
           // - 常规模式：双击两页之间的空白带（页 i 内容区底 → 页 i+1 内容区顶）收起页间空白；
           // - 收起模式：双击页界分隔线（±4px）恢复。
@@ -5794,8 +5961,8 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
           marginBottom: '24px',
           borderRadius: '8px',
           background: 'transparent',
-          width: pageWidthPx,
-          minHeight: pageRefMinH * (editZoom / 100),
+          width: mpCols > 1 ? mpGridW * (editZoom / 100) : pageWidthPx,
+          minHeight: mpCols > 1 ? mpGridH * (editZoom / 100) : pageRefMinH * (editZoom / 100),
           overflow: 'visible',
         }}
       >
@@ -5807,14 +5974,47 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             鼠标点击全部落空（点击无光标/无法编辑；触摸管线正常，故此前难定位）。
             仅在真正需要缩放（zoom≠100）时才挂 transform。 */}
         <div
+          data-testid={mpCols > 1 ? 'word-mp-grid' : undefined}
+          data-mp-cols={mpCols > 1 ? mpCols : undefined}
           style={{
-            width: pageWidthPx,
-            ...(editZoom !== 100 ? { transform: `scale(${editZoom / 100})`, transformOrigin: 'top center' } : {}),
+            width: mpCols > 1 ? mpGridW : pageWidthPx,
+            ...(mpCols > 1
+              ? { transform: `scale(${editZoom / 100})`, transformOrigin: 'top left', height: mpGridH }
+              : editZoom !== 100 ? { transform: `scale(${editZoom / 100})`, transformOrigin: 'top center' } : {}),
           }}
         >
         {/* 纸页背景层：每张纸依据分页引擎算出的实际内容位置绘制，与内容严格对齐 */}
         <div ref={sheetsLayerRef} style={{ position: 'absolute', inset: 0, zIndex: 0, pointerEvents: 'none' }}>
-          {visibleRects.map((p, i) => (
+          {mpCols > 1 ? visibleRects.map((p, i) => {
+            const row = Math.floor(i / mpCols), col = i % mpCols
+            const isActive = i === mpActive
+            const slice = isActive ? '' : (mpSlices[i] || '')
+            return (
+              <div key={`mp-${i}`} data-testid={`word-mp-page-${i}`}
+                onMouseDown={(e) => onMpCloneMouseDown(e, i)}
+                style={{
+                  position: 'absolute', left: col * mpColStep, top: row * mpRowStep,
+                  width: pageWidthPx, height: p.height || pageHeightPx, overflow: 'hidden',
+                  background: bgColor, borderRadius: 8, boxShadow: '0 0 32px rgba(15, 23, 42, 0.06)',
+                  pointerEvents: isActive ? 'none' : 'auto', cursor: isActive ? 'default' : 'text',
+                }}>
+                {slice ? (
+                  <div className="ProseMirror pm-nocaret" style={{ position: 'absolute', left: 0, top: 0, width: pageWidthPx, height: p.height || pageHeightPx, margin: 0, padding: 0, overflow: 'hidden', background: 'transparent' }}
+                    dangerouslySetInnerHTML={{ __html: slice }} />
+                ) : null}
+                {docFooterHF.text && !(pageNumber?.enabled && isFooterSameAsPageNumberTemplate(docFooterHF.text, pageNumber.format)) && (
+                  <div style={{ position: 'absolute', bottom: Math.round(docMargins.bottom * 0.2), left: docMargins.left, right: docMargins.right, fontSize: docFooterHF.fontSize ? `${Math.max(9, Math.round(docFooterHF.fontSize * 1.333))}px` : '12px', fontFamily: docFooterHF.fontFamily || undefined, fontWeight: docFooterHF.bold ? 700 : 400, fontStyle: docFooterHF.italic ? 'italic' : undefined, color: docFooterHF.color ? `#${docFooterHF.color}` : 'var(--color-text-muted)', textAlign: (docFooterHF.align as any) || 'center', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', pointerEvents: 'none' }}>
+                    {docFooterHF.text}
+                  </div>
+                )}
+                {pageNumber?.enabled && (
+                  <div style={{ position: 'absolute', bottom: Math.round(docMargins.bottom * 0.45) - 8, left: 0, width: pageWidthPx, textAlign: (pageNumber.align as any) || 'center', fontSize: `${((pageNumber.fontSize || 18) / 2)}px`, color: pageNumber.fontColor || 'var(--color-text-muted)', fontFamily: pageNumber.fontFamily || undefined, fontWeight: pageNumber.bold ? 700 : 400, fontStyle: pageNumber.italic ? 'italic' : 'normal', pointerEvents: 'none' }}>
+                    {fillPageNumber(pageNumber.format, i + 1, visibleRects.length)}
+                  </div>
+                )}
+              </div>
+            )
+          }) : visibleRects.map((p, i) => (
             <Fragment key={i}>
               <div className={(showGridlines ? 'page-grid ' : '') + 'pg-paper'} style={{ position: 'absolute', top: bodyTop + p.top, left: 0, width: pageWidthPx, height: p.height, backgroundColor: bgColor, boxShadow: '0 0 32px rgba(15, 23, 42, 0.06)', borderRadius: '8px' }}>
                 {/* 文本输入区四角直角标记：仅“显示标记”时显示，标记“可输入内容的起始位置空间”——
@@ -5911,7 +6111,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             不挡正文编辑，仅脚注行可交互。.doc-fn-overlay 同时被 pageRef 的
             onMouseDown/onDoubleClick 豁免（否则空白区点击会打飞选区、双击会
             误触发「收起页间空白」翻转版面）。 */}
-        <div className="doc-fn-overlay" style={{ position: 'absolute', inset: 0, zIndex: 2, pointerEvents: 'none' }}>
+        <div className="doc-fn-overlay" style={{ position: 'absolute', inset: 0, zIndex: 2, pointerEvents: 'none', display: mpCols > 1 ? 'none' : undefined }}>
           {visibleRects.map((p, i) => (footnotesByPage[i] || []).length > 0 && (
             <div key={`fnpg${i}`} style={{ position: 'absolute', top: bodyTop + p.top, left: 0, width: pageWidthPx, height: p.height, pointerEvents: 'none' }}>
               {/* 每页脚注区：脚注文本显示在引用所在页底部，而非文档末尾。
@@ -5951,11 +6151,11 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             </div>
           ))}
         </div>
-        <div style={{ position: 'relative', zIndex: 1 }}>
+        <div style={{ position: mpCols > 1 ? 'absolute' : 'relative', left: mpCols > 1 ? 0 : undefined, top: mpCols > 1 ? 0 : undefined, width: mpCols > 1 ? mpGridW : undefined, height: mpCols > 1 ? mpGridH : undefined, zIndex: 1, pointerEvents: mpCols > 1 ? 'none' : undefined }}>
           {/* 水平标尺（Word 风格：厘米刻度 + 页边距 + 可拖拽缩进滑块）。
               加常量 key 固定身份：本节点同为 ProseMirror 宿主容器的前置兄弟，
               切换标尺时不得让后续兄弟发生跨位置 reconcile。 */}
-          {showRuler && (
+          {showRuler && mpCols < 2 && (
             <Ruler
               key="doc-ruler"
               width={pageWidthPx}
@@ -5996,12 +6196,25 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
               textAlign: (docHeaderFmt.align as any) || 'center',
               cursor: 'pointer',
               minHeight: docHeader ? 'auto' : '0',
-              display: docHeader ? 'block' : 'none',
+              display: docHeader && mpCols < 2 ? 'block' : 'none',
             }}>
             {docHeader}
           </div>
           {/* 编辑器主体 — 应用页边距 + 分栏 */}
-          <div style={{ position: 'relative', display: 'flex', flex: 1 }}>
+          <div ref={mpWindowRef} data-testid={mpCols > 1 ? 'word-mp-active' : undefined} data-mp-page={mpCols > 1 ? mpActive : undefined}
+            style={mpCols > 1 ? {
+              position: 'absolute',
+              left: (mpActive % mpCols) * mpColStep,
+              top: Math.floor(mpActive / mpCols) * mpRowStep,
+              width: pageWidthPx,
+              height: visibleRects[mpActive]?.height || pageHeightPx,
+              overflow: 'hidden',
+              display: 'block',
+              pointerEvents: 'auto',
+              zIndex: 2,
+              background: bgColor,
+              borderRadius: 8,
+            } : { position: 'relative', display: 'flex', flex: 1 }}>
             {/* 行号层。
                 该层是 ProseMirror 宿主容器的兄弟节点，且它是绝对定位的纯装饰层。
                 此处必须用「常驻 + key + display 切换」而不是 `{cond && ...}` 条件渲染：
@@ -6010,7 +6223,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             <div
               key="line-numbers"
               style={{
-                display: docLineNumbers ? 'block' : 'none',
+                display: docLineNumbers && mpCols < 2 ? 'block' : 'none',
                 position: 'absolute',
                 left: 0,
                 top: 0,
@@ -6051,8 +6264,9 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
                 columnGap: docColumns > 1 ? '32px' : undefined,
                 columnRule: docColumns > 1 ? '1px solid var(--color-border)' : undefined,
                 background: 'transparent',
-                minHeight: '100%',
+                minHeight: mpCols > 1 ? undefined : '100%',
                 position: 'relative',
+                ...(mpCols > 1 ? { transform: `translateY(${-(visibleRects[mpActive]?.top || 0)}px)` } : {}),
               }}
               className={`${showRuler ? 'show-ruler' : ''} ${showGridlines ? 'show-gridlines' : ''} ${eyeCareMode ? 'eye-care-mode' : ''} ${showMarks ? 'show-marks' : ''}`}
             />
@@ -6065,6 +6279,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
               fontSize: '0.82em',
               color: 'var(--color-text-muted)',
               background: bgColor,
+              display: mpCols > 1 ? 'none' : undefined,
             }}>
               {footnotes.map((f) => (
                 <div key={f.sectionPos} style={{ display: 'flex', alignItems: 'flex-start', gap: '4px', margin: '2px 0' }}
@@ -6090,7 +6305,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
             拖动边界即改页边距。与水平标尺同一个「标尺」开关控制（Word 也是单开关）。
             绝对定位、不进入文档流，也不碰 ProseMirror 宿主容器的兄弟位置 ——
             避免条件渲染引发的跨位置 reconcile（见 pm-host 注释）。 */}
-        {showRuler && visibleRects.map((p, i) => (
+        {showRuler && mpCols < 2 && visibleRects.map((p, i) => (
           <div
             key={`doc-vruler-${i}`}
             style={{
@@ -6470,7 +6685,7 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
           </div>
           <button
             data-testid="word-pages-back"
-            onClick={() => { manualBackZoomRef.current = zoom; autoPagesRef.current = false; setViewMode('edit') }}
+            onClick={() => setViewMode('edit')}
             className="px-3 py-1.5 text-xs rounded-md font-medium"
             style={{ background: 'var(--color-primary)', color: 'white' }}
           >← {t('view.backToEdit')}</button>
