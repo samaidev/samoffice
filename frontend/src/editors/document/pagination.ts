@@ -57,6 +57,22 @@ export function createPaginationPlugin(
   let lastSkipSig = ''
   let lastDocSig = ''
   let lastContentMaxY = 0
+  // round90：记录上轮分页结束时的布局高度签名（块高之和+滚动高+列宽），
+  // heal 阶段若发现布局高度已变（字体/行高度量晚到），清行表缓存并整篇重排。
+  let layoutSigAtRecompute = ''
+  const layoutSigOf = (d: HTMLElement) => {
+    let sum = 0
+    const kids = d.children
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i] as HTMLElement
+      if (el.classList && el.classList.contains('ProseMirror-widget')) continue
+      // 排除含行级断点 widget 的段落：其高度随断点 margin 修正变化（校验轮
+      // 每次微调都会改变高度），不应被当作“字体/行高度量变化”触发整篇重排。
+      if (el.querySelector && el.querySelector('.pg-linebreak')) continue
+      sum += el.offsetHeight
+    }
+    return d.clientWidth + ':' + sum
+  }
   // round70 脚注预留状态（根治“脚注覆盖正文”）：
   // 每页正文可用高度 = per - 该页脚注区高度。脚注属于哪一页依赖分页结果，
   // 分页容量又依赖脚注高度 —— 两阶段收敛：本轮用上一轮的预留表排版，
@@ -138,7 +154,11 @@ export function createPaginationPlugin(
   // 缓存：按 (节点 key, 布局宽) 缓存行表，文档/几何未变时在增量编辑、
   // 校验轮、heal 重算之间复用。key = 块节点引用（PM 节点不可变，内容一变
   // 即新引用，天然失效）；布局宽 = clientWidth（缩放/改边距后失效）。
-  const lineTopsCache = new Map<any, { w: number; rows: { offset: number; top: number; height: number }[] }>()
+  const lineTopsCache = new Map<any, { w: number; h: number; rows: { offset: number; top: number; height: number }[] }>()
+  // DOM 元素 → 上次缓存行表时的自然高（pg-measuring 下测得）。heal 用它
+  // 与当前渲染高的“去断点 margin 估算值”对比，检测字体/行高度量晚到导致的
+  // 行表失效（实测自然高 780→540 而缓存行间距仍 26px，少断一行、正文越出下直角）。
+  const lineCacheHByEl = new WeakMap<HTMLElement, number>()
   // 子块几何缓存（表格行/列表条目）：key = 块节点引用（内容变更即新引用失效），
   // 值附带测量时的布局宽（clientWidth），宽变（缩放/边距变化）即失效。
   // 打开大文档时 heal/校验轮的重复重算不再对每张表逐行 rect。
@@ -156,17 +176,25 @@ export function createPaginationPlugin(
   }
   const measureLineTops = (el: HTMLElement, blockFrom: number, nodeKey?: any, view?: EditorView): { offset: number; top: number; height: number }[] => {
     const cacheW = el.clientWidth
+    const cacheH = el.offsetHeight
     if (nodeKey) {
       const hit = lineTopsCache.get(nodeKey)
-      if (hit && hit.w === cacheW) return hit.rows
+      // round90：行高可能因 WebKit 字形回退/字体度量切换而在首次排版后变化，
+      // 仅比宽度会命中旧行表（实测自然高从 780→540 而缓存行间距仍 26px），
+      // 模型与渲染错位 → 分页推下量少算、正文越出下直角。
+      if (hit && hit.w === cacheW && hit.h === cacheH) {
+        lineCacheHByEl.set(el, hit.h)
+        return hit.rows
+      }
     }
-    const blockH = el.offsetHeight
+    const blockH = cacheH
     const res: { offset: number; top: number; height: number }[] = []
     const cacheAndReturn = (rows: { offset: number; top: number; height: number }[]) => {
       if (nodeKey) {
         if (lineTopsCache.size > 4096) lineTopsCache.clear()
-        lineTopsCache.set(nodeKey, { w: cacheW, rows })
+        lineTopsCache.set(nodeKey, { w: cacheW, h: cacheH, rows })
       }
+      lineCacheHByEl.set(el, cacheH)
       return rows
     }
     // 无 view（无法把 DOM 行盒映射回文档位置）时退化为“整块一行”：
@@ -576,6 +604,7 @@ export function createPaginationPlugin(
         const blockNat = cumTop[k]
         const blockH = blockHeights[k]
         let blockPageNo = pageOf(blockTop)
+
         // 该块“被推下后”的实际顶部坐标（含已计算的断点 margin，用于底部累计）
         let actualTop = blockTop
 
@@ -1265,6 +1294,7 @@ export function createPaginationPlugin(
         }
       }
 
+      try { layoutSigAtRecompute = layoutSigOf(dom) } catch { /* ignore */ }
       // 渲染真值转储：仅在分页签名变化时输出一次（延迟 250ms 等 ProseMirror
       // 完成新 decoration 的渲染），供“模型 vs 渲染”精确对账。
       // 空闲时外部周期性事务会触发重算但签名不变 —— 此时绝不输出，防止日志膨胀。
@@ -1336,6 +1366,8 @@ export function createPaginationPlugin(
         onCount(pageCount)
         ;(window as any).__pgDoneSig = (window as any).__pgMetricsSig
         healKick?.()
+        // round90：分页装饰落定后刷新超宽公式适配（行内断点会改变公式所在行位置）
+        try { (window as any).__mathRefit?.() } catch { /* ignore */ }
         // 诊断：把真实坐标 dump 到全局变量，供外部脚本只读读取（不触发 wails bridge）
         // round45：默认关闭 —— 该对象含全部块的明细（长文档每轮 ~20KB 字符串），
         // 且 PAGINATION_DEBUG 落盘 ~/.samoffice/boot.log 曾膨胀到 499MB、拖慢启动。
@@ -1425,6 +1457,7 @@ export function createPaginationPlugin(
         onCount(pageCount)
         ;(window as any).__pgDoneSig = (window as any).__pgMetricsSig
         healKick?.()
+        try { (window as any).__mathRefit?.() } catch { /* ignore */ }
       }
     } catch {
       /* 测量失败不影响编辑 */
@@ -1659,6 +1692,13 @@ export function createPaginationPlugin(
       // dispatch 一个仅携带 pagination meta 的空事务（文档未变，
       // recompute 内部按新 metrics 重算全部断点）。
       ;(window as any).__pgRecompute = () => schedule(editorView)
+      // round90：公式 NodeView 缩放字号会改变段落行布局（PM 节点/宽度均未变，
+      // 行首缓存会命中旧值）——提供清缓存重算钩子。
+      ;(window as any).__pgInvalidateLayout = () => {
+        lineTopsCache.clear()
+        subTopsCache.clear()
+        schedule(editorView)
+      }
       // round31：空闲自愈 —— 每帧几何可能因字体 hinting/合成器时序在
       // 临界断点间漂移（4 次实测 1 次回程 zoom 残留旧 mt，bad=10）。
       // 定时扫一次「块顶落在页间空白带」的漏断块并按 DOM 实况修正 ——
@@ -1680,10 +1720,45 @@ export function createPaginationPlugin(
           const per2 = m2.pageContentPerPage
           const step2 = m2.collapse ? per2 : (m2.pageHeightPx + m2.gap)
           const dom2 = editorView.dom as HTMLElement
+          // round90：先检查布局高度是否在分页测量后发生了变化（字体/字形度量
+          // 晚到会让段落的行高/行数变化）。有变化则清掉行表缓存并整篇重排，
+          // 否则旧断点会按旧高度落位导致正文/公式越出下直角。
+          try {
+            if (layoutSigAtRecompute && layoutSigOf(dom2) !== layoutSigAtRecompute) {
+              lineTopsCache.clear()
+              subTopsCache.clear()
+              healStable = 0
+              schedule(editorView)
+              if (healStable < 3) healTimer = window.setTimeout(heal, healDelay)
+              return
+            }
+          } catch { /* ignore */ }
           const domTop2 = dom2.getBoundingClientRect().top
-          let needFix = false
           const kids = (Array.from(dom2.children) as HTMLElement[])
             .filter((el) => !el.classList.contains('ProseMirror-widget'))
+          // 行表缓存自然高与当前 DOM 估算自然高不一致 → 行高度量已变且未重算，
+          // 清缓存并整篇重排（仅含行级断点的段落需检查，数量少、成本低）。
+          let staleLines = false
+          for (const el of kids) {
+            if (!el.querySelector || !el.querySelector('.pg-linebreak')) continue
+            const cachedH = lineCacheHByEl.get(el)
+            if (cachedH == null) continue
+            let mtSum = 0
+            const wl = el.querySelectorAll('.pg-linebreak')
+            for (let wi = 0; wi < wl.length; wi++) {
+              mtSum += parseFloat(getComputedStyle(wl[wi]).marginTop) || 0
+            }
+            if (Math.abs(el.offsetHeight - mtSum - cachedH) > 2) { staleLines = true; break }
+          }
+          if (staleLines) {
+            lineTopsCache.clear()
+            subTopsCache.clear()
+            healStable = 0
+            schedule(editorView)
+            healTimer = window.setTimeout(heal, healDelay)
+            return
+          }
+          let needFix = false
           for (const el of kids) {
             // round42：跳过带 .pg-brk（块级断）的块 —— 它们已被块级断
             // 正确放置到页顶，但段落块盒的行盒 leading（半行距，实测 ~6px）
@@ -1733,6 +1808,7 @@ export function createPaginationPlugin(
           healKick = null
           disarmGestureWatch()
           delete (window as any).__pgRecompute
+          delete (window as any).__pgInvalidateLayout
         },
       }
     },

@@ -39,6 +39,13 @@ import {
 } from './ribbonIcons'
 import type { Document, SpellError, PageNumberConfig, HeaderFooterContent, Backend } from '../../types/udm'
 
+// round90：超宽公式适配回调集。分页重算（插入/移除行内断点）可能改变公式
+// 所在行的水平位置，重算结束后统一安排一次重新适配。
+const mathFitSetters = new Set<() => void>()
+if (typeof window !== 'undefined') {
+  ;(window as any).__mathRefit = () => { mathFitSetters.forEach((f) => { try { f() } catch { /* ignore */ } }) }
+}
+
 interface Props {
   document: Document
   spellErrors?: SpellError[]
@@ -3878,6 +3885,94 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
       else { dom.style.fontSize = '' }
     }
     applyFontSize()
+    // round90（用户报告：第 69–76、128 页等少数超宽公式越出纸张右边界）：
+    // KaTeX 公式宽度可超过正文区（行内公式原 overflow:visible 直接溢出；
+    // 块级公式在框内被裁切/横向滚动）。渲染后按可用宽度等比缩小公式字号
+    // （KaTeX 内部尺寸全按 em 级联，改 .katex 根字号即整体缩放），
+    // 让公式完整可见且不越过右边界。
+    let fitRaf = 0
+    let fitRo: ResizeObserver | null = null
+    let baseKFs = 0
+    let lastFitKey = ''
+    let lastFitFs = ''
+    const fitMath = () => {
+      if (!dom.isConnected) return
+      const k = dom.querySelector('.katex') as HTMLElement | null
+      if (!k) return
+      const parent = dom.parentElement as HTMLElement | null
+      if (!parent) return
+      const inline = inlineMode()
+      const curFs = k.style.fontSize
+      if (!(baseKFs > 0)) {
+        if (curFs) k.style.fontSize = ''
+        baseKFs = parseFloat(getComputedStyle(k).fontSize) || 0
+      }
+      if (!(baseKFs > 0)) return
+      if (curFs) k.style.fontSize = ''
+      const domCs = getComputedStyle(dom)
+      const domRect = dom.getBoundingClientRect()
+      let avail = 0
+      let padB = 0
+      if (inline) {
+        const pcs = getComputedStyle(parent)
+        const pr = parent.getBoundingClientRect()
+        const limitRight = pr.left + parent.clientLeft + parent.clientWidth - (parseFloat(pcs.paddingRight) || 0)
+        avail = limitRight - domRect.left - (parseFloat(domCs.marginRight) || 0)
+      } else {
+        padB = (parseFloat(domCs.paddingLeft) || 0) + (parseFloat(domCs.paddingRight) || 0) +
+          (parseFloat(domCs.borderLeftWidth) || 0) + (parseFloat(domCs.borderRightWidth) || 0)
+        avail = domRect.width - padB
+      }
+      if (!(avail > 0)) { if (curFs) k.style.fontSize = curFs; return }
+      const key = `${inline ? 1 : 0}|${Math.round(avail * 10)}|${inline ? Math.round(domRect.left * 10) : 0}|${baseKFs}`
+      if (key === lastFitKey) {
+        if (curFs !== lastFitFs) k.style.fontSize = lastFitFs
+        return
+      }
+      lastFitKey = key
+      // 自然宽度用 max-content 实测：inline-block 的 scrollWidth 在内容溢出时
+      // 会被 max-width 钳到容器宽（实测自然 685 却返回 594），不能作缩放依据。
+      const savedMax = dom.style.maxWidth
+      const savedW = dom.style.width
+      let scale = 1
+      // 迭代逼近：KaTeX 字形度量在小字号下并非严格线性（实测 0.88×字号只缩小
+      // 约 0.94×宽度），按实测宽度逐轮修正，直到完整落在可用宽度内。
+      for (let pass = 0; pass < 6; pass++) {
+        k.style.fontSize = scale < 0.999 ? (baseKFs * scale) + 'px' : ''
+        dom.style.maxWidth = 'none'
+        dom.style.width = 'max-content'
+        const natural = dom.getBoundingClientRect().width - padB
+        dom.style.maxWidth = savedMax
+        dom.style.width = savedW
+        if (!(natural > avail + 0.5)) break
+        const next = scale * ((avail - 0.5) / natural)
+        if (next <= 0.25) { scale = 0.25; break }
+        if (next > scale - 0.0005) break
+        scale = next
+      }
+      const finalFs = scale < 0.999 ? (baseKFs * scale) + 'px' : ''
+      k.style.fontSize = finalFs
+      lastFitFs = finalFs
+      if (curFs !== finalFs) {
+        try {
+          const inv = (window as any).__pgInvalidateLayout
+          if (inv) inv(); else (window as any).__pgRecompute?.()
+        } catch { /* ignore */ }
+      }
+      if (!fitRo && typeof ResizeObserver !== 'undefined') {
+        fitRo = new ResizeObserver(() => { scheduleFit() })
+        fitRo.observe(parent)
+      }
+    }
+    const scheduleFit = (retry = 3) => {
+      if (fitRaf) return
+      fitRaf = window.requestAnimationFrame(() => {
+        fitRaf = 0
+        if (!dom.isConnected) { if (retry > 0) scheduleFit(retry - 1); return }
+        fitMath()
+      })
+    }
+    mathFitSetters.add(scheduleFit)
     // round23 性能修复：渲染签名缓存（见 update 注释）
     let lastSig = `${node.attrs.latex}|${inlineMode() ? 1 : 0}|${node.attrs.fontSize || ''}`
     const render = () => {
@@ -3903,6 +3998,10 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
       dom.title = '双击编辑公式'
       dom.style.cursor = 'pointer'
       applyFontSize()
+      baseKFs = 0
+      lastFitKey = ''
+      scheduleFit()
+      try { (window as any).document?.fonts?.ready?.then(() => { lastFitKey = ''; scheduleFit() }) } catch { /* ignore */ }
     }
     render()
     dom.addEventListener('mousedown', (ev: Event) => {
@@ -3962,6 +4061,13 @@ const isFooterSameAsPageNumberTemplate = (text: string, fmt?: string) => {
         lastSig = sig
         render()
         return true
+      },
+      destroy() {
+        mathFitSetters.delete(scheduleFit)
+        if (fitRaf) cancelAnimationFrame(fitRaf)
+        fitRaf = 0
+        fitRo?.disconnect()
+        fitRo = null
       },
     }
   }

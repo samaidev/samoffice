@@ -1750,9 +1750,10 @@ ol.ref-list > li::before {
 .sam-math-inline {
   display: inline-block;
   width: auto;
-  /* 真·长公式（如带求和上下限的一行推导）宽度可超过正文区：框内横向滚动，
-     不越出纸张右直角。max-width:none 会让单个原子节点撑穿页面。 */
-  max-width: 100%;
+  /* 真·长公式（如带求和上下限的一行推导）宽度可超过正文区：
+     1) 元素自身宽度不超过父级正文区（扣除左右 2px 外边距，避免 +4px 溢出）；
+     2) 内容由 NodeView 的 fitMath 按可用宽度等比缩小字号（round90）。 */
+  max-width: calc(100% - 4px);
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
