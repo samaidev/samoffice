@@ -196,9 +196,17 @@ export function createPaginationPlugin(
     // 纯几何映射，不依赖视口：posAtCoords 走 elementFromPoint/caretFromPoint，
     // 对滚动到视口外的段落（长文档绝大多数内容）拿不到或拿错位置；
     // 也不依赖字符分类（长英文词内折行、行内原子后换行都能定位）。
-    const lineStartIndex = (tn: Text, lineTopRel: number): number => {
+    const lineStartIndex = (tn: Text, lineTopRel: number, lineHRel: number): number => {
       const len = tn.length
-      const th = lineTopRel - pitch * 0.5
+      // round89（用户报告“很多页面内容超过四角直角”，如第 23 页）：
+      // WebKit 对“折到下一行的行首字符”的单字符 Range 矩形会返回跨两行的
+      // 异常矩形（top 落在上一行、height≈2×行高、width≈整行），用 top 做
+      // 二分判定会把行首少算几个字符（如把行首 41 算成 42）——行级断点
+      // 因此插到行中间，WebKit 会把该行后半截挤到新行（多出一整行），且
+      // 断点推下量按错误行顶计算，整段越出页面下直角。
+      // 改用单字符矩形 bottom 与“本行片段底边”比较：WebKit 异常矩形的
+      // bottom 仍落在本行底边，Chrome 也一致，两种引擎都能定位真正行首。
+      const th = lineTopRel + Math.max(1, lineHRel * 0.5)
       let lo = 0
       let hi = len
       while (lo < hi) {
@@ -206,9 +214,9 @@ export function createPaginationPlugin(
         range.setStart(tn, mid)
         range.setEnd(tn, Math.min(mid + 1, len))
         const r = range.getBoundingClientRect()
-        // 零宽/零高字符（软连字符、零宽空格等）不参与“行顶”判定
+        // 零宽/零高字符（软连字符、零宽空格等）不参与判定
         if (!(r.height > 0 && r.width > 0)) { lo = mid + 1; continue }
-        if (r.top - elTop >= th) hi = mid
+        if (r.bottom - elTop >= th) hi = mid
         else lo = mid + 1
       }
       return Math.min(lo, len)
@@ -216,7 +224,7 @@ export function createPaginationPlugin(
     const pushTextRect = (tn: Text, rect: DOMRect) => {
       if (!(rect.height > 0 && rect.width > 0)) return
       let pos: number | null = null
-      try { pos = view.posAtDOM(tn, lineStartIndex(tn, rect.top - elTop)) } catch { pos = null }
+      try { pos = view.posAtDOM(tn, lineStartIndex(tn, rect.top - elTop, rect.height)) } catch { pos = null }
       const off = pos === null ? null : normOffset(pos)
       if (off === null) return
       cands.push({ offset: off, top: rect.top - elTop, bottom: rect.bottom - elTop })
