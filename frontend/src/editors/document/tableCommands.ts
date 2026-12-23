@@ -572,16 +572,15 @@ function decodeSides(enc: string): boolean[] {
 // innerH 内部横线 | innerV 内部竖线
 // opts.color / opts.width 提供时同时设置线色（hex）/线宽（pt，0=恢复默认 1px）。
 //
-// round68 修复（用户主诉"不管选左框线还是右框线，所有边框按钮都失效，
-// 都会弄成全边框"）—— 两个根因：
-// ① 旧实现对方位预设只做"加线"（sides[n]=true），而新表格单元格未自定义
-//    边框时 decodeSides 默认四边全有 → 左/右/上/下/内部/外侧点了都还是
-//    全边框，视觉上"全部失效"。MS Word 的预设是【切换】语义：参与边当前
-//    全开 → 全部去掉；否则 → 全部加上（all/none 保持绝对设置）。
-// ② 表格是 border-collapse:collapse（schema.ts table toDOM），折叠模式下
-//    共享边由相邻两格中"较强"一侧绘制 —— 只关掉本格的边，邻居的反向边
-//    仍把线画出来。因此去线必须【双侧同删】：关掉某格的边时同步关掉
-//    相邻格的反向边（对齐 Word 的共享边模型）。
+// round71（用户主诉"内部边框、外部边框等没有真正生效"）：
+// MS Word 的边框预设是【替换】语义，而不是只加线：
+//   全框线表点"外侧框线" → 只剩外框；点"内部框线" → 只剩内部网格；
+//   点"内部横线" → 只剩内部横线；单边按钮同理只保留该边。
+// 旧实现（round70）只把参与边设为开、非参与边保持原状，默认全框线表上
+// 点内部/外侧/横线/竖线全都没有任何可见变化（用户感知"按钮没用"）。
+// 折叠边框（border-collapse:collapse）下共享边由相邻两格共同决定，
+// 所以任何被置为无线的边，若选区外邻居还有反向边，必须同步关掉邻居反向边
+// （否则单侧关不掉，线仍被邻居画出来）。
 export function setCellBorders(state: any, dispatch: any, preset: string, opts?: { color?: string; width?: number }): boolean {
   if (!dispatch) return !!getTableInfo(state)
   const info = getTableInfo(state)
@@ -612,45 +611,39 @@ export function setCellBorders(state: any, dispatch: any, preset: string, opts?:
     rowOffset += row.nodeSize
   }
 
-  // 预设"参与边"矩阵（true/false=该边由本预设管辖，undefined=不管辖）；
-  // 边序 [top,right,bottom,left]。单格点内部框线/横线/竖线时全表均无参与边。
-  const part = (r: number, c: number): (boolean | undefined)[] => {
+  // 预设目标边矩阵：每格四边 [top,right,bottom,left] 的目标开关（true=有线）。
+  // 预设=选区边框的完整目标集合（未列出的边一律关闭）。
+  // 单格/单行/单列点对应内部预设时 Word 同样不生效，直接返回。
+  if (preset === 'inner' && (startRow === endRow || startCol === endCol)) return false
+  if (preset === 'innerH' && startRow === endRow) return false
+  if (preset === 'innerV' && startCol === endCol) return false
+  const part = (r: number, c: number): boolean[] => {
     switch (preset) {
-      case 'all': case 'none': return [true, true, true, true]
+      case 'all': return [true, true, true, true]
+      case 'none': return [false, false, false, false]
       case 'outer': return [r === startRow, c === endCol, r === endRow, c === startCol]
       case 'inner': return [r > startRow, c < endCol, r < endRow, c > startCol]
-      case 'innerH': return [r > startRow, undefined, r < endRow, undefined]
-      case 'innerV': return [undefined, c < endCol, undefined, c > startCol]
-      case 'top': return [r === startRow, undefined, undefined, undefined]
-      case 'bottom': return [undefined, undefined, r === endRow, undefined]
-      case 'left': return [undefined, undefined, undefined, c === startCol]
-      case 'right': return [undefined, c === endCol, undefined, undefined]
+      case 'innerH': return [r > startRow, false, r < endRow, false]
+      case 'innerV': return [false, c < endCol, false, c > startCol]
+      case 'top': return [r === startRow, false, false, false]
+      case 'bottom': return [false, false, r === endRow, false]
+      case 'left': return [false, false, false, c === startCol]
+      case 'right': return [false, c === endCol, false, false]
       default: return []
     }
   }
 
   // 选区矩形覆盖的格子（按节点去重，colspan 只处理一次）
-  const sel = new Map<number, { sides: boolean[]; attrs: any; p: (boolean | undefined)[] }>()
+  const sel = new Map<number, { sides: boolean[]; next: boolean[]; attrs: any }>()
   for (let r = startRow; r <= endRow; r++) {
     for (let c = startCol; c <= endCol; c++) {
       const g = grid[r] && grid[r][c]
       if (!g || sel.has(g.pos)) continue
-      sel.set(g.pos, { sides: decodeSides(g.attrs.borders), attrs: g.attrs, p: part(r, c) })
+      const p = part(r, c)
+      if (p.length !== 4) return false
+      sel.set(g.pos, { sides: decodeSides(g.attrs.borders), next: p, attrs: g.attrs })
     }
   }
-
-  // round70（用户主诉①）：预设改为【应用语义】—— 预设 = 确保参与边存在。
-  // 旧 toggle 语义（全开→关）让"全框线表点内部框线"变成清空内线，用户看到
-  // "内部没出现框线反而外部有"，与按钮名称直觉相反。新语义：all=全开；
-  // none=全关；其余预设恒为【开】参与边。想清除请点「无框线」。
-  const decision = preset === 'all' ? true
-    : preset === 'none' ? false
-    : (() => {
-      let any = false
-      for (const it of sel.values()) it.p.forEach(pj => { if (pj) any = true })
-      return any ? true : null // 无参与边（如单格点"内部框线"）：无事可做
-    })()
-  if (decision === null) return false
 
   let changed = false
   const mkAttrs = (attrs: any, sides: boolean[], applyStyle = true): any => {
@@ -679,11 +672,10 @@ export function setCellBorders(state: any, dispatch: any, preset: string, opts?:
       const it = sel.get(g.pos)!
       if (!done.has(g.pos)) {
         done.add(g.pos)
-        const next = [...it.sides]
-        it.p.forEach((pj, i) => { if (pj) next[i] = decision })
-        // round69：颜色/线宽是独立维度 —— 边框编码未变时（已是目标预设）也要写入
+        const next = it.next
+        // 颜色/线宽是独立维度 —— 边框编码未变时（已是目标预设）也要写入
         // borderColor/borderW（用户改色/改宽后点预设，旧逻辑因 sides 不变直接跳过 →
-        // 颜色粗细永不生效 —— 两个 e2e 用例红色/3pt 失败的根因）。
+        // 颜色粗细永不生效）。
         const encSame = next.map(b => (b ? '1' : '0')).join('') === it.sides.map(b => (b ? '1' : '0')).join('')
         const styled = mkAttrs(it.attrs, next)
         const colorChanged = opts && opts.color && opts.color !== it.attrs.borderColor
@@ -693,14 +685,12 @@ export function setCellBorders(state: any, dispatch: any, preset: string, opts?:
           changed = true
         }
       }
-      // 去线传播：本格被关掉的边，把选区外邻居的反向边一并关掉
+      // 去线传播：本格被置为无线的边，把选区外邻居的反向边一并关掉
       // （collapse 模式下共享边由较强一侧绘制，单侧关不掉）
-      if (!decision) {
-        if (it.p[0]) neighborOff(r - 1, c, 2)
-        if (it.p[1]) neighborOff(r, c + 1, 3)
-        if (it.p[2]) neighborOff(r + 1, c, 0)
-        if (it.p[3]) neighborOff(r, c - 1, 1)
-      }
+      if (!it.next[0]) neighborOff(r - 1, c, 2)
+      if (!it.next[1]) neighborOff(r, c + 1, 3)
+      if (!it.next[2]) neighborOff(r + 1, c, 0)
+      if (!it.next[3]) neighborOff(r, c - 1, 1)
     }
   }
   for (const [pos, cur] of out) {
