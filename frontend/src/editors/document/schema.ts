@@ -73,27 +73,93 @@ function cssStr(s: string): string {
  * 必须从节点属性重建 —— 这里就是那个“从节点属性重建”的入口。
  * 支持四边独立边框编码 borders（上/右/下/左，'1'=有线 '0'=无线）与 borderColor。
  */
-export function cellDomStyle(node: any): string {
-  const enc: string = node.attrs.borders || ''
-  const sides: boolean[] = enc.length === 4 ? enc.split('').map(ch => ch === '1') : [true, true, true, true]
-  // 边框色兼容两种来源格式：前端颜色选择器存 "#rrggbb"，docx 解析器存 "rrggbb"（无 #，
-  // core.TableCell 约定）。无 # 的裸十六进制是非法 CSS（"0.5pt solid 000000" 整条声明
-  // 会被浏览器丢弃 → 边框消失），此处统一归一化补 #。
+function decodeCellSides(enc: string): boolean[] {
+  return enc && enc.length === 4 ? enc.split('').map(ch => ch === '1') : [true, true, true, true]
+}
+
+// 边框色兼容两种来源格式：前端颜色选择器存 "#rrggbb"，docx 解析器存 "rrggbb"（无 #，
+// core.TableCell 约定）。无 # 的裸十六进制是非法 CSS（"0.5pt solid 000000" 整条声明
+// 会被浏览器丢弃 → 边框消失），此处统一归一化补 #。
+function cellBorderColor(node: any): string {
   const rawColor: string = (node.attrs.borderColor || '').trim()
-  const color = /^#?[0-9a-fA-F]{3,8}$/.test(rawColor)
+  return /^#?[0-9a-fA-F]{3,8}$/.test(rawColor)
     ? (rawColor.startsWith('#') ? rawColor : '#' + rawColor)
     : '#cbd5e1'
+}
+
+function cellBorderWidth(node: any): string {
   const bw = node.attrs.borderW
-  const line = `${bw && bw > 0 ? bw + 'pt' : '1px'} solid ${color}`
+  return bw && bw > 0 ? bw + 'pt' : '1px'
+}
+
+// 单元格某一侧的 CSS 边框线（与 cellDomStyle 同源）；该侧无线时返回 ''。
+export function cellSideLine(node: any, side: number): string {
+  const sides = decodeCellSides(node.attrs.borders || '')
+  if (!sides[side]) return ''
+  return `${cellBorderWidth(node)} solid ${cellBorderColor(node)}`
+}
+
+// 表格外框顶边/左边的 CSS 线：仅当首行（顶边）/最左列（左边）所有单元格同侧均有线且线型一致时
+// 返回该线型。表格根元素自带同款 border-top/border-left（border-collapse 下与单元格边框
+// 折叠为同一条线，不会加粗），用于兜底部分 Chromium/WebView2 在折叠边框模式下丢失
+// 首行上边/首列左边的问题（与 round66 Excel 首行首列外围边框同源缺陷）。
+export function tableOuterTopLine(tableNode: any): string {
+  if (!tableNode || tableNode.childCount === 0) return ''
+  const row0 = tableNode.child(0)
+  if (row0.childCount === 0) return ''
+  let line = ''
+  for (let i = 0; i < row0.childCount; i++) {
+    const l = cellSideLine(row0.child(i), 0)
+    if (!l) return ''
+    if (!line) line = l
+    else if (line !== l) return ''
+  }
+  return line
+}
+
+export function tableOuterLeftLine(tableNode: any): string {
+  if (!tableNode || tableNode.childCount === 0) return ''
+  const occ: boolean[][] = []
+  let line = ''
+  for (let r = 0; r < tableNode.childCount; r++) {
+    const row = tableNode.child(r)
+    if (!occ[r]) occ[r] = []
+    let c = 0
+    for (let i = 0; i < row.childCount; i++) {
+      const cell = row.child(i)
+      while (occ[r][c]) c++
+      const cs = cell.attrs.colspan || 1
+      const rs = cell.attrs.rowspan || 1
+      if (c === 0) {
+        const l = cellSideLine(cell, 3)
+        if (!l) return ''
+        if (!line) line = l
+        else if (line !== l) return ''
+      }
+      for (let ri = r; ri < r + rs; ri++) {
+        if (!occ[ri]) occ[ri] = []
+        for (let ci = c; ci < c + cs; ci++) occ[ri][ci] = true
+      }
+      c += cs
+    }
+  }
+  return line
+}
+
+export function cellDomStyle(node: any): string {
+  const sides = decodeCellSides(node.attrs.borders || '')
   const s: string[] = [
-    sides[0] ? `border-top: ${line}` : 'border-top: none',
-    sides[1] ? `border-right: ${line}` : 'border-right: none',
-    sides[2] ? `border-bottom: ${line}` : 'border-bottom: none',
-    sides[3] ? `border-left: ${line}` : 'border-left: none',
+    sides[0] ? `border-top: ${cellSideLine(node, 0)}` : 'border-top: none',
+    sides[1] ? `border-right: ${cellSideLine(node, 1)}` : 'border-right: none',
+    sides[2] ? `border-bottom: ${cellSideLine(node, 2)}` : 'border-bottom: none',
+    sides[3] ? `border-left: ${cellSideLine(node, 3)}` : 'border-left: none',
     'padding: 6px 10px',
     `vertical-align: ${node.attrs.vAlign || 'top'}`,
   ]
   if (node.attrs.align) s.push(`text-align: ${node.attrs.align}`)
+  // round72：首行上边兜底条纹的 CSS 变量（见 index.css —— 折叠边框丢失时由背景条纹绘制）
+  s.push(`--sam-bt-w: ${sides[0] ? cellBorderWidth(node) : '0px'}`)
+  s.push(`--sam-bt-c: ${sides[0] ? cellBorderColor(node) : 'transparent'}`)
   // 列宽（对齐 MS Word 固定列宽模型）：colwidth 为 px 数值（数组形式仅存在于
   // prosemirror-tables 习惯中，本项目统一用单数值 = 该单元格宽度）。
   // 存在任一 colwidth 时表格由 table.toDOM 切换 table-layout:fixed，
@@ -374,6 +440,11 @@ export const schema = new Schema({
             style += '; table-layout: fixed; width: ' + Math.round(sum) + 'px'
           }
         }
+        // 外框顶边/左边兜底（见 tableOuterTopLine 注释）
+        const outerTop = tableOuterTopLine(node)
+        if (outerTop) style += '; border-top: ' + outerTop
+        const outerLeft = tableOuterLeftLine(node)
+        if (outerLeft) style += '; border-left: ' + outerLeft
         return ['table', { class: className, style, 'data-align': align || 'left' }, 0]
       },
       parseDOM: [{

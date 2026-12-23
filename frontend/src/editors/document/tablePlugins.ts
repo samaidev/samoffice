@@ -12,6 +12,7 @@ import { Plugin } from 'prosemirror-state'
 import { Node as PMNode, Fragment } from 'prosemirror-model'
 import { CellSelection } from 'prosemirror-tables'
 import type { EditorView } from 'prosemirror-view'
+import { tableOuterTopLine, tableOuterLeftLine } from './schema'
 
 const CELL_MIN_W = 24   // 列最小宽度（px）
 const ROW_MIN_H = 24    // 行最小高度（px）
@@ -102,6 +103,11 @@ export class DocTableView {
     const st = this.table.style
     st.borderCollapse = 'collapse'
     st.margin = '8px 0'
+    // 外框顶边/左边兜底（用户报告：所有框线/外侧框线等漏掉顶部框线）：部分 Chromium/WebView2
+    // 在 border-collapse 下丢失首行上边/首列左边。表格根边框与单元格边框在折叠模式下合并为
+    // 同一条线（不加粗、不改变几何），单元格边框丢失时由表格根边框兜底绘制。
+    st.borderTop = tableOuterTopLine(node) || ''
+    st.borderLeft = tableOuterLeftLine(node) || ''
     if (align === 'center') { st.marginLeft = 'auto'; st.marginRight = 'auto' }
     else if (align === 'right') { st.marginLeft = 'auto'; st.marginRight = '' }
     else if (align === 'left') { st.marginRight = 'auto'; st.marginLeft = '' }

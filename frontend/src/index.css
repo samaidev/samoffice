@@ -1284,6 +1284,23 @@ table td, table th {
 .ProseMirror .pg-brk-table > table {
   border-collapse: separate !important;
   border-spacing: 0px !important;
+  /* 跨页表格已切 separate：单元格自绘边框；表格根边框兜底线关闭，避免顶边/左边双线 */
+  border-top: none !important;
+  border-left: none !important;
+}
+
+/* round72（用户报告：所有框线/外侧框线等漏掉顶部框线）：
+   折叠边框模式下部分 Chromium/WebView2 会丢失首行上边。给首行单元格加与 border-top
+   同位置同粗细的背景条纹兜底（background-origin:border-box 使其与折叠边框像素重合，
+   正常引擎不增粗，实测 dsf 1/1.25/1.5 正常态与丢边态像素一致）；
+   该侧无线时 --sam-bt-w 为 0px，不绘制。 */
+.ProseMirror table.pm-table tr:first-child > td,
+.ProseMirror table.pm-table tr:first-child > th {
+  background-image: linear-gradient(var(--sam-bt-c, transparent), var(--sam-bt-c, transparent));
+  background-size: 100% var(--sam-bt-w, 0px);
+  background-position: 0 0;
+  background-repeat: no-repeat;
+  background-origin: border-box;
 }
 
 /* === 护眼模式 (eye care) ===
